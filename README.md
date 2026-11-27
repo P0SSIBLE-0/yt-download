@@ -2,107 +2,107 @@
 
 A Chrome extension that adds a download button directly to the YouTube player controls. Click it to see every available video resolution and audio track, then download with one click.
 
-The extension is the UI. A small local helper (Node.js + [yt-dlp](https://github.com/yt-dlp/yt-dlp)) does the actual downloading, so HD video, separate audio tracks and automatic muxing all work reliably.
+The extension is the UI. Chrome launches a local Node.js + [yt-dlp](https://github.com/yt-dlp/yt-dlp) helper automatically over **Chrome Native Messaging** whenever needed — no manual server window, port configuration, or background daemon required.
 
 ![Download panel open in the YouTube player](docs/screenshot.png)
 
 ## Features
 
+- **Zero-server Native Messaging** — Chrome starts `host\run-host.bat` on demand and closes it automatically when idle.
 - **In-player button** — appears in the YouTube control bar next to the settings button on any `/watch` page.
 - **Full format picker** — every resolution and codec YouTube offers, with file size, FPS, HDR and codec badges.
 - **Video and Audio tabs** — pick a video resolution (audio is merged in automatically) or download just the audio track.
-- **Live progress** — download speed, ETA and percentage shown in the panel while yt-dlp works.
-- **Cancel anytime** — stop a running job from the panel; the helper kills the process and cleans up.
-- **Saved to Downloads** — finished files are handed to Chrome's normal download manager and confirmed once Chrome reports them complete.
-- **Safe edge cases** — live streams are flagged, video-only formats are disabled when ffmpeg is missing, and concurrent jobs are capped.
-- **No account, no tracking** — the helper runs on `127.0.0.1` and only talks to YouTube.
+- **Real-time streaming progress** — download speed, ETA and percentage stream directly from `yt-dlp` into the panel.
+- **Cancel anytime** — stop a running job from the panel; the helper kills `yt-dlp`/`ffmpeg` and cleans up temp files.
+- **Saved to Downloads** — finished files are moved directly into your Windows Downloads folder with an **Open folder** shortcut.
+- **Safe edge cases** — live streams are flagged, video-only formats are disabled when `ffmpeg` is missing, and concurrent jobs are capped.
 - **SPA-aware** — keeps working as you navigate between videos without a page reload.
 
-## Requirements
+## Requirements (Windows)
 
-| Tool | Why | Install (Windows) |
+| Tool | Why | Install (PowerShell) |
 | --- | --- | --- |
-| Node.js 18+ | runs the local helper | `winget install OpenJS.NodeJS.LTS` |
+| Node.js 18+ | runs the Native Messaging host | `winget install OpenJS.NodeJS.LTS` |
 | yt-dlp | extracts and downloads streams | `winget install yt-dlp.yt-dlp` |
 | ffmpeg | merges HD video + audio | `winget install Gyan.FFmpeg` |
 
-On macOS/Linux install the same three tools with your package manager (`brew install node yt-dlp ffmpeg`, `sudo apt install nodejs ffmpeg` + the yt-dlp binary).
+## Install (2 Steps)
 
-## Install
+### 1. Load the unpacked extension
 
-### 1. Start the companion
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select this `yt-download` folder.
+3. Copy the 32-character **Extension ID** shown on the extension card (or click the extension toolbar icon to copy the ready-to-run command).
 
-Double-click `server\start.bat` (Windows) or run:
+### 2. Register the Native Messaging host
 
-```bash
-cd server
-node server.js
+Open PowerShell in this repository folder and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\host\install-host.ps1 <EXTENSION_ID>
 ```
 
-Keep the window open. It listens on `http://127.0.0.1:8765`.
+(You can also omit `<EXTENSION_ID>` and the script will prompt for it.)
 
-### 2. Load the extension
+This writes `host\com.ytdownload.host.json` with absolute paths and registers it per-user under `HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.ytdownload.host` (no administrator privileges required). It also checks that `node`, `yt-dlp`, and `ffmpeg` are available on `PATH`.
 
-1. Open `chrome://extensions`.
-2. Enable **Developer mode**.
-3. Click **Load unpacked** and select this `youtube-downloader` folder.
-4. Pin the extension if you want quick access to settings.
+To uninstall the Native Messaging registration later:
 
-### 3. Use it
+```powershell
+powershell -ExecutionPolicy Bypass -File .\host\uninstall-host.ps1
+```
 
-1. Open any YouTube video and start playing.
-2. Click the download icon in the player controls.
-3. Pick a resolution or audio track.
+## Use it
 
-The first time a video is opened the helper extracts formats, which can take a few seconds. The panel shows a skeleton while that happens.
+1. Open or reload any YouTube video (`/watch`).
+2. Click the download icon in the player controls next to Settings.
+3. Pick a resolution or audio track — progress streams in real time and finished files are saved to your Downloads folder.
 
-## Settings
+## Smoke Test
 
-Click the extension icon:
+Verify the Native Messaging framing, `yt-dlp`/`ffmpeg` detection, URL validation, and clean exit directly from PowerShell:
 
-- **Companion URL** — change the port if `8765` is taken. Use `http://127.0.0.1:<port>`.
-- **Connection test** — shows whether the helper and yt-dlp are reachable.
-- **Setup guide** — opens the built-in walkthrough.
-
-Settings are stored with `chrome.storage.local`.
+```powershell
+node .\host\test-host.js
+```
 
 ## How it works
 
 ```
 YouTube page
-  └─ content.js  (adds the button + panel, polls job progress)
-       │ chrome.runtime messages
+  └─ src/content.js  (adds the button + panel, receives streamed progress)
+       │ chrome.runtime.connect ("ytdl-content")
        ▼
-  background.js (extension service worker, fetches the helper)
-       │ HTTP on 127.0.0.1:8765
+  src/background.js  (MV3 service worker, bridges content ports ↔ native host)
+       │ chrome.runtime.connectNative("com.ytdownload.host")
        ▼
-  server/server.js
-       ├─ POST /api/formats   → yt-dlp -J
-       ├─ POST /api/download  → yt-dlp -f … (merges with ffmpeg)
-       ├─ GET  /api/jobs/:id  → progress
-       ├─ POST /api/jobs/:id/cancel → stop a job and clean up
-       └─ GET  /api/jobs/:id/file → hands the file to chrome.downloads
+  host/run-host.bat → host/native-host.js  (4-byte UInt32LE length-prefixed JSON stdio)
+       └─ host/downloader.js  (transport-agnostic yt-dlp / ffmpeg manager)
+            ├─ formats   → yt-dlp -J (stripped to UI fields, < 1 MB)
+            ├─ download  → yt-dlp -f … (streams progress, merges with ffmpeg, saves to Downloads)
+            ├─ cancel    → terminates yt-dlp/ffmpeg process tree & cleans temp dir
+            └─ openFolder → reveals file in Windows Explorer
 ```
 
-The extension never implements YouTube's signature handling itself. yt-dlp is the maintained component, so when YouTube changes something you only update yt-dlp (`yt-dlp -U`).
+The extension never implements YouTube's signature handling itself. `yt-dlp` is the maintained component, so when YouTube changes something you only update `yt-dlp` (`yt-dlp -U`).
 
 ## Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
-| "Companion app is offline" | Start `server\start.bat`; confirm the port matches the popup setting; press Retry in the panel. |
+| "Native host not registered" | Run `.\host\install-host.ps1 <EXTENSION_ID>` and verify the ID matches `chrome://extensions`. |
+| "Extension ID is not allowed" | Re-run `.\host\install-host.ps1 <EXTENSION_ID>` after reloading from a new folder path. |
 | Button missing | Reload the YouTube tab. The button only appears on `/watch` pages with a player. |
 | `yt-dlp` error on a specific video | Run `yt-dlp -U`, then retry. Age-restricted or members-only videos can still fail. |
-| No 1080p+ options | The upload may not have them, or the higher tiers may be unavailable to signed-out clients. |
-| Merge fails | Install ffmpeg and restart the helper. |
-| Port already in use | Set `PORT=8766` before starting the server and update the popup URL. |
+| Merge fails | Install `ffmpeg`, ensure it is on `PATH`, and restart Chrome. |
+| Host debugging | Inspect `host\native-host.log` for timestamped host diagnostics. |
 
 ## Privacy and security
 
-- The helper binds to `127.0.0.1` only and is not reachable from the network.
-- It accepts only `youtube.com` / `youtu.be` URLs, so it cannot be used as a general proxy.
-- Requests are accepted only from extension origins (plus local tools without an `Origin` header).
-- No analytics, accounts or external servers.
+- Communication happens strictly over Chrome's local `stdio` Native Messaging pipe — no local TCP ports are opened.
+- `host/downloader.js` accepts only `youtube.com` / `youtu.be` HTTPS URLs.
+- Only the registered `chrome-extension://<EXTENSION_ID>/` origin can launch the host.
+- No analytics, accounts, or external servers.
 
 ## Legal
 
@@ -111,17 +111,23 @@ Downloading content may violate YouTube's Terms of Service and copyright law. Us
 ## Project layout
 
 ```
-youtube-downloader/
-├─ manifest.json          MV3 manifest
-├─ icons/                 extension icons
+yt-download/
+├─ manifest.json                MV3 manifest (nativeMessaging permission)
+├─ icons/                       extension icons
 ├─ src/
-│  ├─ content.js          player button, format panel, progress polling
-│  ├─ styles.css          panel + button styling (YouTube dark theme)
-│  ├─ background.js       messaging + companion HTTP client + downloads
-│  ├─ popup.html/js       settings and connection test
-│  └─ setup.html          built-in setup guide
+│  ├─ content.js                player button, format panel, real-time progress UI
+│  ├─ styles.css                panel + button styling (YouTube dark theme)
+│  ├─ background.js             MV3 service worker bridging content ports ↔ native host
+│  ├─ popup.html/js             native host status, install command copy, Downloads shortcut
+│  └─ setup.html                built-in setup guide
+├─ host/
+│  ├─ downloader.js             transport-agnostic yt-dlp / ffmpeg runner & event emitter
+│  ├─ native-host.js            Chrome Native Messaging stdio host (UInt32LE framing)
+│  ├─ run-host.bat              Windows launcher (@echo off)
+│  ├─ com.ytdownload.host.json  Native Messaging host manifest template
+│  ├─ install-host.ps1          idempotent per-user HKCU registry installer
+│  ├─ uninstall-host.ps1        registry uninstaller
+│  └─ test-host.js              Native Messaging stdio smoke test
 └─ server/
-   ├─ server.js           zero-dependency Node helper around yt-dlp
-   ├─ start.bat           Windows launcher
-   └─ package.json
+   └─ server.js                 optional HTTP wrapper reusing host/downloader.js
 ```

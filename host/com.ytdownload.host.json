@@ -1,0 +1,9 @@
+{
+    "name":  "com.ytdownload.host",
+    "description":  "YouTube Downloader Native Messaging Host",
+    "path":  "C:\\Dev\\Projects\\Active\\extension\\yt-download\\host\\run-host.bat",
+    "type":  "stdio",
+    "allowed_origins":  [
+                            "chrome-extension://omkanhkcepaldbceikcdkiimapklgjjk/"
+                        ]
+}

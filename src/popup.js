@@ -1,12 +1,14 @@
-const DEFAULT_BASE = "http://127.0.0.1:8765";
-
 const dot = document.getElementById("dot");
 const statusTitle = document.getElementById("status-title");
 const statusSub = document.getElementById("status-sub");
-const urlInput = document.getElementById("url");
+const installCmdInput = document.getElementById("install-cmd");
+const copyBtn = document.getElementById("copy-cmd");
 const testButton = document.getElementById("test");
-const saveButton = document.getElementById("save");
+const openFolderButton = document.getElementById("open-folder");
 const guideButton = document.getElementById("guide");
+
+const extId = chrome.runtime.id || "<EXTENSION_ID>";
+installCmdInput.value = `.\\host\\install-host.ps1 ${extId}`;
 
 function send(message) {
   return new Promise((resolve) => {
@@ -24,66 +26,56 @@ function setStatus(kind, title, sub) {
   dot.className = `dot ${kind}`;
   statusTitle.textContent = title;
   statusSub.textContent = sub;
-}
-
-function normalizeBase(value) {
-  let raw = String(value || "").trim() || DEFAULT_BASE;
-  if (!/^https?:\/\//i.test(raw)) raw = `http://${raw}`;
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") return null;
-  return `${url.protocol}//${url.host}`;
+  statusSub.title = sub;
 }
 
 async function testConnection() {
-  setStatus("checking", "Checking companion…", urlInput.value || DEFAULT_BASE);
+  setStatus("checking", "Checking native host…", "com.ytdownload.host");
   const response = await send({ type: "YTDL_HEALTH" });
 
   if (response.ok && response.data && response.data.ok) {
     const version = response.data.ytdlp || "unknown";
     const ffmpeg = response.data.ffmpeg ? "ffmpeg ready" : "ffmpeg missing";
-    setStatus("online", "Companion online", `yt-dlp ${version} · ${ffmpeg}`);
+    setStatus("online", "Native host ready", `yt-dlp ${version} · ${ffmpeg}`);
     return;
   }
 
   if (response.ok && response.data && !response.data.ok) {
-    setStatus("offline", "Companion problem", response.data.error || "yt-dlp was not found");
+    setStatus("offline", "Tool missing", response.data.error || "yt-dlp was not found");
     return;
   }
 
+  const title =
+    response.code === "host_not_installed" || response.code === "host_forbidden"
+      ? "Host not registered"
+      : "Native host offline";
   const reason =
     response.error === "timeout"
-      ? "The helper did not respond in time"
-      : "Start server\\start.bat, then test again";
-  setStatus("offline", "Companion offline", reason);
+      ? "The native host did not respond in time"
+      : response.error || `Run .\\host\\install-host.ps1 ${extId}`;
+  setStatus("offline", title, reason);
 }
 
-async function save() {
-  const base = normalizeBase(urlInput.value);
-  if (!base) {
-    setStatus("offline", "Invalid URL", "Use http://127.0.0.1:8765 or http://localhost:8765");
-    return;
+copyBtn.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(installCmdInput.value);
+    copyBtn.textContent = "Copied!";
+    setTimeout(() => {
+      copyBtn.textContent = "Copy command";
+    }, 1500);
+  } catch {
+    installCmdInput.select();
   }
-  urlInput.value = base;
-  await chrome.storage.local.set({ companionUrl: base });
-  await testConnection();
-}
+});
 
 testButton.addEventListener("click", testConnection);
-saveButton.addEventListener("click", save);
-urlInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter") save();
+
+openFolderButton.addEventListener("click", async () => {
+  await send({ type: "YTDL_OPEN_FOLDER" });
 });
+
 guideButton.addEventListener("click", () => {
   chrome.tabs.create({ url: chrome.runtime.getURL("src/setup.html") });
 });
 
-chrome.storage.local.get("companionUrl").then((stored) => {
-  urlInput.value = stored.companionUrl || DEFAULT_BASE;
-  testConnection();
-});
+testConnection();

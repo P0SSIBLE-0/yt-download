@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="../icons/favicon.svg">
 <title>YouTube Downloader — Setup guide</title>
 <style>
   :root {
@@ -111,13 +112,6 @@
   li {
     margin: 5px 0;
   }
-  a {
-    color: #3ea6ff;
-    text-decoration: none;
-  }
-  a:hover {
-    text-decoration: underline;
-  }
   .note {
     padding: 12px 14px;
     color: #b8c4cf;
@@ -131,13 +125,6 @@
     background: rgba(255, 92, 92, 0.08);
     border-color: rgba(255, 92, 92, 0.22);
   }
-  kbd {
-    padding: 1px 6px;
-    font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
-    font-size: 11.5px;
-    background: rgba(255, 255, 255, 0.1);
-    border-radius: 5px;
-  }
   footer {
     margin-top: 26px;
     color: #7a7a7a;
@@ -149,60 +136,50 @@
 <body>
 <main>
   <div class="hero">
-    <img src="../icons/icon-48.png" alt="">
+    <img src="../icons/favicon.svg" alt="">
     <h1>Setup guide</h1>
   </div>
-  <p class="lede">The extension is the interface. A tiny local helper does the actual downloading with yt-dlp, so every resolution and audio track works reliably.</p>
+  <p class="lede">Chrome starts the local Node.js + yt-dlp helper automatically over Native Messaging whenever you open a YouTube video and click Download — no manual server window or background daemon required.</p>
 
   <section class="card">
-    <h2><span class="num">1</span> Install the three tools</h2>
-    <p>Open PowerShell and run:</p>
+    <h2><span class="num">1</span> Prerequisites &amp; Load the Extension</h2>
+    <p>Ensure <b>Node.js 18+</b>, <b>yt-dlp</b>, and <b>ffmpeg</b> are installed on your <code>PATH</code>:</p>
     <pre>winget install OpenJS.NodeJS.LTS
 winget install yt-dlp.yt-dlp
 winget install Gyan.FFmpeg</pre>
-    <p>Close and reopen PowerShell afterwards, then confirm all three respond:</p>
-    <pre>node --version
-yt-dlp --version
-ffmpeg -version</pre>
-    <p class="note">Already have them? Skip to step 2. ffmpeg is only needed for merging HD video with audio.</p>
-  </section>
-
-  <section class="card">
-    <h2><span class="num">2</span> Start the companion</h2>
-    <p>In the extension folder, double-click:</p>
-    <pre>server\start.bat</pre>
-    <p>Keep that window open while you download. It listens only on <code>127.0.0.1:8765</code> and is not reachable from the internet. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to stop it.</p>
-  </section>
-
-  <section class="card">
-    <h2><span class="num">3</span> Load the extension</h2>
     <ul>
-      <li>Open <code>chrome://extensions</code>.</li>
-      <li>Turn on <b>Developer mode</b> (top right).</li>
-      <li>Click <b>Load unpacked</b> and pick the <code>youtube-downloader</code> folder.</li>
-      <li>Pin the extension, then reload any open YouTube tab.</li>
+      <li>Open <code>chrome://extensions</code> and enable <b>Developer mode</b>.</li>
+      <li>Click <b>Load unpacked</b> and select the <code>yt-download</code> folder.</li>
+      <li>Copy the generated 32-character <b>Extension ID</b> (or click the extension icon to copy the full command).</li>
     </ul>
   </section>
 
   <section class="card">
-    <h2><span class="num">4</span> Use it</h2>
-    <p>Open any YouTube video. A download icon appears in the player controls next to the settings button. Click it to see every available resolution, file size, codec and audio bitrate, then pick one.</p>
-    <p>The panel has <b>Video</b> and <b>Audio</b> tabs. HD video is merged with the best audio track automatically and saved to your normal Downloads folder.</p>
+    <h2><span class="num">2</span> Register the Native Messaging Host</h2>
+    <p>Open PowerShell in the <code>yt-download</code> folder and run the per-user installer (no admin required):</p>
+    <pre>powershell -ExecutionPolicy Bypass -File .\host\install-host.ps1 &lt;EXTENSION_ID&gt;</pre>
+    <p>This writes <code>host\com.ytdownload.host.json</code> with your Extension ID and registers it under <code>HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.ytdownload.host</code>.</p>
+    <p class="note">To remove the registration later, run <code>powershell -ExecutionPolicy Bypass -File .\host\uninstall-host.ps1</code>.</p>
+  </section>
+
+  <section class="card">
+    <h2><span class="num">3</span> Use it</h2>
+    <p>Reload any open YouTube tab and click the download icon in the player controls next to the settings button. Pick any video resolution or audio track — progress streams in real time and finished files are saved directly to your Downloads folder.</p>
   </section>
 
   <section class="card">
     <h2>Troubleshooting</h2>
     <ul>
-      <li><b>“Companion app is offline”</b> — the <code>start.bat</code> window is closed or the port is different. Start it, then use the retry button in the panel.</li>
-      <li><b>yt-dlp errors on a video</b> — update it with <code>yt-dlp -U</code>. YouTube changes often.</li>
-      <li><b>No 1080p or higher</b> — that video may only offer lower resolutions, or you may be seeing a members-only / age-restricted stream.</li>
-      <li><b>Downloads are slow</b> — YouTube throttles some streams. The helper fetches with multiple connections, but large 4K files still take a while.</li>
+      <li><b>"Native host is not registered"</b> — run <code>.\host\install-host.ps1 &lt;EXTENSION_ID&gt;</code> and verify the ID matches <code>chrome://extensions</code>.</li>
+      <li><b>"Extension ID is not allowed"</b> — if you reloaded the extension from a different path, its ID may have changed. Re-run <code>install-host.ps1</code> with the new ID.</li>
+      <li><b>yt-dlp errors on a video</b> — update it with <code>yt-dlp -U</code>, then retry.</li>
+      <li><b>Check logs</b> — native host diagnostics are written to <code>host\native-host.log</code>.</li>
     </ul>
   </section>
 
   <p class="note warn">Download only videos you own or have permission to use, and respect YouTube’s Terms of Service and local copyright law.</p>
 
-  <footer>YouTube Downloader · companion edition</footer>
+  <footer>YouTube Downloader · Chrome Native Messaging edition</footer>
 </main>
 </body>
 </html>

@@ -13,6 +13,7 @@
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 1 21h22L12 2zm1 15h-2v-2h2v2zm0-4h-2V8h2v5z"/></svg>';
   const ICON_CLOUD_OFF =
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46A5.5 5.5 0 0 1 17.5 10H19a3.5 3.5 0 0 1 1.96 6.39l1.42 1.42A5.49 5.49 0 0 0 19.35 10zM3.27 2.5 2 3.77l2.1 2.1A5.5 5.5 0 0 0 6.5 17H17l1.73 1.73 1.27-1.27L3.27 2.5zM6.5 15a3.5 3.5 0 0 1-.35-6.98l6.4 6.4V15H6.5z"/></svg>';
+  const FAVICON_URL = chrome.runtime.getURL("icons/favicon.svg");
 
   const state = {
     videoId: null,
@@ -22,12 +23,23 @@
     activeTab: "video",
     loading: false,
     error: null,
+    errorCode: null,
     job: null,
-    pollToken: 0,
-    loadToken: 0
+    loadToken: 0,
+    clip: {
+      enabled: false,
+      start: "",
+      end: "",
+      exactCuts: true
+    }
   };
 
-  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let bgPort = null;
+  let clientReqSeq = 0;
+  let warmTimer = null;
+  let clipDragState = null;
+  let lastClipDragAt = 0;
+  const pendingResponses = new Map();
 
   const FORMATS_TTL = 5 * 60 * 1000;
   const formatsCache = new Map();
@@ -50,28 +62,155 @@
     const existing = formatRequests.get(videoId);
     if (existing) return existing;
 
-    let request = send({
+    const request = send({
       type: "YTDL_FORMATS",
       url: `https://www.youtube.com/watch?v=${videoId}`
-    }).then((response) => {
-      if (response.ok && response.data && Array.isArray(response.data.formats)) {
-        formatsCache.set(videoId, { data: response.data, at: Date.now() });
-      }
-      return response;
-    });
-    request = request.finally(() => formatRequests.delete(videoId));
+    })
+      .then((response) => {
+        if (response.ok && response.data && Array.isArray(response.data.formats)) {
+          if (formatsCache.size >= 30) {
+            formatsCache.delete(formatsCache.keys().next().value);
+          }
+          formatsCache.set(videoId, { data: response.data, at: Date.now() });
+        }
+        return response;
+      })
+      .finally(() => {
+        formatRequests.delete(videoId);
+      });
+
     formatRequests.set(videoId, request);
     return request;
   }
 
-  function warmFormats() {
+  function scheduleWarmFormats() {
+    if (warmTimer) {
+      clearTimeout(warmTimer);
+      warmTimer = null;
+    }
     if (!isWatchPage()) return;
     const videoId = currentVideoId();
-    if (!videoId || cachedFormats(videoId)) return;
-    fetchFormats(videoId);
+    if (!videoId || cachedFormats(videoId) || formatRequests.has(videoId)) return;
+    warmTimer = setTimeout(() => {
+      warmTimer = null;
+      if (isWatchPage() && currentVideoId() === videoId && !cachedFormats(videoId)) {
+        fetchFormats(videoId);
+      }
+    }, 350);
+  }
+
+  function handleJobEvent(msg) {
+    const job = state.job;
+    if (!job) return;
+    if (job.id && msg.jobId && job.id !== msg.jobId) return;
+
+    switch (msg.event) {
+      case "progress": {
+        if (!job.active) return;
+        const data = msg.data || {};
+        if (msg.jobId && !job.id) job.id = msg.jobId;
+        job.percent = Number(data.percent) || 0;
+        job.state = data.state || "downloading";
+        job.speed = data.speed || "";
+        job.eta = data.eta || "";
+        renderFooter();
+        break;
+      }
+
+      case "saving": {
+        if (!job.active) return;
+        const data = msg.data || {};
+        if (msg.jobId && !job.id) job.id = msg.jobId;
+        job.state = "saving";
+        job.percent = 100;
+        job.speed = "";
+        job.eta = "";
+        if (data.filename) job.filename = data.filename;
+        renderFooter();
+        break;
+      }
+
+      case "saved":
+      case "done": {
+        if (!job.active && job.state !== "saving") return;
+        const data = msg.data || {};
+        if (msg.jobId && !job.id) job.id = msg.jobId;
+        if (data.filename) job.filename = data.filename;
+        if (data.filePath) job.filePath = data.filePath;
+        if (typeof msg.downloadId === "number") job.downloadId = msg.downloadId;
+        else if (typeof data.downloadId === "number") job.downloadId = data.downloadId;
+        markSaved();
+        break;
+      }
+
+      case "cancelled":
+        markCancelled();
+        break;
+
+      case "error":
+        if (job.active) {
+          failJob(msg.error || "Download failed", msg.code);
+        }
+        break;
+
+      default:
+        break;
+    }
+  }
+
+  function ensureBgPort() {
+    if (bgPort) return bgPort;
+    try {
+      const port = chrome.runtime.connect({ name: "ytdl-content" });
+      port.onMessage.addListener((msg) => {
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "YTDL_RESPONSE" && msg.clientRequestId) {
+          const entry = pendingResponses.get(msg.clientRequestId);
+          if (entry) {
+            pendingResponses.delete(msg.clientRequestId);
+            entry.resolve(msg.response || { ok: false, error: "no_response" });
+          }
+          return;
+        }
+        if (msg.type === "YTDL_JOB_EVENT") {
+          handleJobEvent(msg);
+        }
+      });
+
+      port.onDisconnect.addListener(() => {
+        if (bgPort === port) bgPort = null;
+        for (const [, entry] of pendingResponses) {
+          entry.resolve({ ok: false, error: "Extension service worker disconnected" });
+        }
+        pendingResponses.clear();
+        if (state.job && state.job.active) {
+          failJob("Extension connection lost");
+        }
+      });
+
+      bgPort = port;
+      return port;
+    } catch {
+      return null;
+    }
   }
 
   function send(message) {
+    const port = ensureBgPort();
+    if (port) {
+      return new Promise((resolve) => {
+        const clientRequestId = `c-${++clientReqSeq}`;
+        pendingResponses.set(clientRequestId, { resolve });
+        try {
+          port.postMessage({ ...message, clientRequestId });
+        } catch (err) {
+          pendingResponses.delete(clientRequestId);
+          bgPort = null;
+          resolve({ ok: false, error: String(err) });
+        }
+      });
+    }
+
     return new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage(message, (response) => {
@@ -97,6 +236,200 @@
 
   function isWatchPage() {
     return location.pathname === "/watch" && Boolean(currentVideoId());
+  }
+
+  function resetClipState() {
+    if (clipDragState) finishClipDrag();
+    state.clip.enabled = false;
+    state.clip.start = "";
+    state.clip.end = "";
+    state.clip.exactCuts = true;
+  }
+
+  function getVideoDuration() {
+    const video = document.querySelector("video.html5-main-video");
+    if (video && Number.isFinite(video.duration) && video.duration > 0) {
+      return video.duration;
+    }
+    const metaDuration = state.formats && Number(state.formats.duration);
+    if (Number.isFinite(metaDuration) && metaDuration > 0) {
+      return metaDuration;
+    }
+    return null;
+  }
+
+  function formatHMS(totalSeconds) {
+    const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+
+  function formatInputTimestamp(seconds, duration) {
+    const sec = Math.max(0, Math.floor(Number(seconds) || 0));
+    const useHours = (Number.isFinite(duration) && duration >= 3600) || sec >= 3600;
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const mm = String(m).padStart(2, "0");
+    const ss = String(s).padStart(2, "0");
+    return useHours ? `${String(h).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function formatDurationBadge(seconds) {
+    const sec = Math.max(0, Math.round(Number(seconds) || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    }
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function parseTimestamp(raw, { allowInf = false } = {}) {
+    const text = String(raw == null ? "" : raw).trim();
+    if (!text) return { empty: true, inf: false, seconds: null };
+    if (allowInf && /^inf$/i.test(text)) return { empty: false, inf: true, seconds: null };
+
+    if (/^\d+$/.test(text)) {
+      const seconds = Number(text);
+      if (!Number.isSafeInteger(seconds) || seconds < 0) return { error: true };
+      return { empty: false, inf: false, seconds };
+    }
+
+    const parts = text.split(":");
+    if (parts.length === 2 || parts.length === 3) {
+      if (parts.some((p, i) => !/^\d{1,2}$/.test(p) && !(i === 0 && /^\d+$/.test(p)))) {
+        return { error: true };
+      }
+      const nums = parts.map((p) => Number(p));
+      let h = 0;
+      let m = 0;
+      let s = 0;
+      if (parts.length === 2) {
+        [m, s] = nums;
+      } else {
+        [h, m, s] = nums;
+        if (m >= 60) return { error: true };
+      }
+      if (s >= 60) return { error: true };
+      return { empty: false, inf: false, seconds: h * 3600 + m * 60 + s };
+    }
+
+    return { error: true };
+  }
+
+  function validateClipState() {
+    if (!state.clip.enabled) {
+      return { active: false, valid: true, error: null, errorField: null, badgeText: "", clip: null };
+    }
+    if (state.formats && state.formats.ffmpeg === false) {
+      return {
+        active: true,
+        valid: false,
+        error: "ffmpeg is required for clip/trim downloads.",
+        errorField: null,
+        badgeText: "",
+        clip: null
+      };
+    }
+
+    const startParsed = parseTimestamp(state.clip.start);
+    if (startParsed.error) {
+      return {
+        active: true,
+        valid: false,
+        error: "Invalid start time (use SS, MM:SS, or HH:MM:SS)",
+        errorField: "start",
+        badgeText: "",
+        clip: null
+      };
+    }
+
+    const endParsed = parseTimestamp(state.clip.end, { allowInf: true });
+    if (endParsed.error) {
+      return {
+        active: true,
+        valid: false,
+        error: "Invalid end time (use SS, MM:SS, or HH:MM:SS)",
+        errorField: "end",
+        badgeText: "",
+        clip: null
+      };
+    }
+
+    const startSec = startParsed.empty ? 0 : startParsed.seconds;
+    const endSec = endParsed.empty || endParsed.inf ? null : endParsed.seconds;
+    const duration = getVideoDuration();
+
+    if (duration !== null) {
+      if (!startParsed.empty && startSec > duration) {
+        return {
+          active: true,
+          valid: false,
+          error: `Start exceeds video duration (${formatInputTimestamp(duration, duration)})`,
+          errorField: "start",
+          badgeText: "",
+          clip: null
+        };
+      }
+      if (endSec !== null && endSec > duration) {
+        return {
+          active: true,
+          valid: false,
+          error: `End exceeds video duration (${formatInputTimestamp(duration, duration)})`,
+          errorField: "end",
+          badgeText: "",
+          clip: null
+        };
+      }
+    }
+
+    if (endSec !== null && startSec >= endSec) {
+      return {
+        active: true,
+        valid: false,
+        error: "Start time must be before end time",
+        errorField: "both",
+        badgeText: "",
+        clip: null
+      };
+    }
+
+    if (endSec === null && duration !== null && startSec >= duration) {
+      return {
+        active: true,
+        valid: false,
+        error: "Start time must be before video end",
+        errorField: "start",
+        badgeText: "",
+        clip: null
+      };
+    }
+
+    let badgeText = "";
+    if (endSec !== null) {
+      badgeText = formatDurationBadge(endSec - startSec);
+    } else if (duration !== null) {
+      badgeText = formatDurationBadge(Math.max(0, duration - startSec));
+    } else {
+      badgeText = startSec === 0 ? "Full" : "To end";
+    }
+
+    return {
+      active: true,
+      valid: true,
+      error: null,
+      errorField: null,
+      badgeText,
+      clip: {
+        start: formatHMS(startSec),
+        end: endSec === null ? "inf" : formatHMS(endSec),
+        exactCuts: Boolean(state.clip.exactCuts)
+      }
+    };
   }
 
   function fmtSize(bytes) {
@@ -128,10 +461,38 @@
     return text.split(".")[0].toUpperCase() || (format.kind === "audio" ? "AUDIO" : "VIDEO");
   }
 
+  function resolutionBadge(format) {
+    if (format.kind === "audio") return null;
+    const w = Number(format.width) || 0;
+    const h = Number(format.height) || 0;
+    if (!w && !h) return null;
+    const shortEdge = w && h ? Math.min(w, h) : h;
+    const longEdge = w && h ? Math.max(w, h) : w;
+    if (shortEdge >= 4320 || longEdge >= 7680) return { label: "8K", cls: "ytdl-chip-uhd" };
+    if (shortEdge >= 2160 || longEdge >= 3840) return { label: "4K", cls: "ytdl-chip-uhd" };
+    if (shortEdge >= 1440 || longEdge >= 2560) return { label: "2K", cls: "ytdl-chip-qhd" };
+    if (shortEdge >= 1080 || longEdge >= 1920) return { label: "FULL HD", cls: "ytdl-chip-fhd" };
+    if (shortEdge >= 720 || longEdge >= 1280) return { label: "HD", cls: "ytdl-chip-hd" };
+    if (shortEdge >= 480 || longEdge >= 854) return { label: "SD", cls: "ytdl-chip-sd" };
+    return null;
+  }
+
   function errorText(code) {
-    if (code === "offline") return "Companion app is offline";
-    if (code === "timeout") return "Companion app timed out";
+    if (code === "timeout") return "Native host timed out";
+    if (code === "offline") return "Native host is unavailable";
     return String(code || "Something went wrong");
+  }
+
+  function isSetupError(code, message) {
+    return (
+      code === "host_not_installed" ||
+      code === "host_forbidden" ||
+      /not registered|install-host\.ps1|allowed_origins/i.test(String(message || ""))
+    );
+  }
+
+  function isContextInvalidated(message) {
+    return /Extension context invalidated/i.test(String(message || ""));
   }
 
   function ensureButton() {
@@ -140,14 +501,20 @@
       state.open = false;
     }
     if (!isWatchPage()) {
-      document.querySelectorAll(".ytdl-button").forEach((node) => node.remove());
+      document.querySelectorAll(".ytdl-button, .ytdl-yt-clip-overlay").forEach((node) => node.remove());
       return;
     }
     if (document.querySelector("ytd-miniplayer[active]")) {
-      document.querySelectorAll(".ytdl-button").forEach((node) => node.remove());
+      document.querySelectorAll(".ytdl-button, .ytdl-yt-clip-overlay").forEach((node) => node.remove());
       if (state.open) closePanel();
       return;
     }
+    const activeId = currentVideoId();
+    if (state.videoId && activeId && state.videoId !== activeId) {
+      onNavigate();
+      return;
+    }
+    syncProgressClipBar();
     const controls = document.querySelector("#movie_player .ytp-right-controls");
     if (!controls) return;
     let button = controls.querySelector(".ytdl-button");
@@ -176,7 +543,7 @@
   function updateButtonBusy() {
     const button = document.querySelector(".ytdl-button");
     if (!button) return;
-    button.classList.toggle("ytdl-busy", Boolean(state.job && state.job.active));
+    button.classList.toggle("ytdl-busy", Boolean(state.loading || (state.job && state.job.active)));
   }
 
   function ensurePanel() {
@@ -192,6 +559,7 @@
     panel.hidden = true;
     panel.innerHTML = `
       <div class="ytdl-head">
+        <img class="ytdl-head-icon" src="" alt="">
         <div class="ytdl-head-text">
           <h2 class="ytdl-head-title">Download</h2>
           <p class="ytdl-head-sub"></p>
@@ -201,6 +569,39 @@
       <div class="ytdl-tabs" role="tablist" aria-label="Download type">
         <button class="ytdl-tab" type="button" role="tab" data-tab="video">Video<span class="ytdl-tab-count"></span></button>
         <button class="ytdl-tab" type="button" role="tab" data-tab="audio">Audio<span class="ytdl-tab-count"></span></button>
+      </div>
+      <div class="ytdl-clip" hidden>
+        <div class="ytdl-clip-bar">
+          <label class="ytdl-clip-toggle">
+            <input class="ytdl-clip-enable" type="checkbox">
+            <span class="ytdl-clip-switch" aria-hidden="true"></span>
+            <span class="ytdl-clip-title">Clip / Trim</span>
+          </label>
+          <span class="ytdl-clip-badge" hidden></span>
+        </div>
+        <div class="ytdl-clip-controls" hidden>
+          <div class="ytdl-clip-row">
+            <div class="ytdl-clip-field">
+              <span class="ytdl-clip-label">Start</span>
+              <div class="ytdl-clip-input-wrap">
+                <input class="ytdl-clip-input" data-field="start" type="text" spellcheck="false" autocomplete="off" placeholder="00:00" aria-label="Clip start time">
+                <button class="ytdl-clip-now" data-field="start" type="button" title="Use current video time">Now</button>
+              </div>
+            </div>
+            <div class="ytdl-clip-field">
+              <span class="ytdl-clip-label">End</span>
+              <div class="ytdl-clip-input-wrap">
+                <input class="ytdl-clip-input" data-field="end" type="text" spellcheck="false" autocomplete="off" placeholder="End" aria-label="Clip end time">
+                <button class="ytdl-clip-now" data-field="end" type="button" title="Use current video time">Now</button>
+              </div>
+            </div>
+          </div>
+          <label class="ytdl-clip-exact">
+            <input class="ytdl-clip-exact-cb" type="checkbox" checked>
+            <span>Exact cuts (re-encode)</span>
+          </label>
+          <p class="ytdl-clip-error" role="alert" hidden></p>
+        </div>
       </div>
       <div class="ytdl-banner" role="status" hidden></div>
       <div class="ytdl-body"></div>
@@ -212,11 +613,13 @@
           </div>
           <div class="ytdl-progress-track"><div class="ytdl-progress-fill"></div></div>
         </div>
+        <button class="ytdl-open-folder" type="button" hidden>Open folder</button>
         <button class="ytdl-cancel" type="button" hidden>Cancel</button>
       </div>
     `;
+    panel.querySelector(".ytdl-head-icon").src = FAVICON_URL;
 
-    ["click", "dblclick", "mousedown", "pointerdown", "contextmenu"].forEach((name) => {
+    ["click", "dblclick", "mousedown", "pointerdown", "contextmenu", "keydown", "keypress", "keyup"].forEach((name) => {
       panel.addEventListener(name, (event) => event.stopPropagation());
     });
 
@@ -229,7 +632,44 @@
       });
     });
 
+    const clipEnable = panel.querySelector(".ytdl-clip-enable");
+    clipEnable.addEventListener("change", () => {
+      state.clip.enabled = clipEnable.checked;
+      syncClipUI();
+    });
+
+    panel.querySelectorAll(".ytdl-clip-input").forEach((input) => {
+      input.addEventListener("input", () => {
+        state.clip[input.dataset.field] = input.value;
+        syncClipUI();
+      });
+    });
+
+    panel.querySelectorAll(".ytdl-clip-now").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const video = document.querySelector("video.html5-main-video");
+        if (!video || !Number.isFinite(video.currentTime)) return;
+        const field = btn.dataset.field;
+        const formatted = formatInputTimestamp(video.currentTime, getVideoDuration());
+        state.clip[field] = formatted;
+        const input = panel.querySelector(`.ytdl-clip-input[data-field="${field}"]`);
+        if (input) input.value = formatted;
+        syncClipUI();
+      });
+    });
+
+    const exactCb = panel.querySelector(".ytdl-clip-exact-cb");
+    exactCb.addEventListener("change", () => {
+      state.clip.exactCuts = exactCb.checked;
+      syncClipUI();
+    });
+
     panel.querySelector(".ytdl-cancel").addEventListener("click", cancelJob);
+    panel.querySelector(".ytdl-open-folder").addEventListener("click", () => {
+      const filePath = state.job && state.job.filePath ? state.job.filePath : "";
+      const downloadId = state.job && typeof state.job.downloadId === "number" ? state.job.downloadId : null;
+      send({ type: "YTDL_OPEN_FOLDER", filePath, downloadId });
+    });
 
     player.appendChild(panel);
     state.panel = panel;
@@ -262,25 +702,40 @@
     const videoId = currentVideoId();
     const token = ++state.loadToken;
     state.videoId = videoId;
+
+    const cached = cachedFormats(videoId);
+    if (cached) {
+      state.loading = false;
+      state.error = null;
+      state.errorCode = null;
+      state.formats = cached;
+      const hasVideo = cached.formats.some((format) => format.kind !== "audio");
+      state.activeTab = hasVideo ? "video" : "audio";
+      updateButtonBusy();
+      render();
+      return;
+    }
+
     state.loading = true;
     state.error = null;
+    state.errorCode = null;
     state.formats = null;
+    updateButtonBusy();
     render();
 
-    const response = await send({
-      type: "YTDL_FORMATS",
-      url: `https://www.youtube.com/watch?v=${videoId}`
-    });
+    const response = await fetchFormats(videoId);
 
     if (token !== state.loadToken || state.videoId !== videoId) return;
 
     state.loading = false;
+    updateButtonBusy();
     if (response.ok && response.data && Array.isArray(response.data.formats)) {
       state.formats = response.data;
       const hasVideo = response.data.formats.some((format) => format.kind !== "audio");
       state.activeTab = hasVideo ? "video" : "audio";
     } else {
       state.error = errorText(response.error);
+      state.errorCode = response.code || null;
     }
     render();
   }
@@ -345,7 +800,7 @@
         const row = document.createElement("div");
         row.className = "ytdl-skeleton";
         row.innerHTML =
-          '<span class="ytdl-sk-badge"></span><span class="ytdl-sk-meta"><span class="ytdl-sk-line"></span><span class="ytdl-sk-line ytdl-sk-short"></span></span>';
+          '<span class="ytdl-sk-badge"></span><span class="ytdl-sk-meta"><span class="ytdl-sk-line"></span><span class="ytdl-sk-line ytdl-sk-short"></span></span><span class="ytdl-sk-action"></span>';
         body.appendChild(row);
       }
     } else if (state.error) {
@@ -369,6 +824,227 @@
     }
 
     renderFooter();
+    syncClipUI();
+  }
+
+  function syncClipUI() {
+    const panel = state.panel || document.querySelector(".ytdl-panel");
+    if (!panel) return;
+    const clipWrap = panel.querySelector(".ytdl-clip");
+    if (!clipWrap) return;
+
+    const showClip = Boolean(state.formats && !state.loading && !state.error);
+    clipWrap.hidden = !showClip;
+    if (!showClip) return;
+
+    const duration = getVideoDuration();
+    const enableCb = clipWrap.querySelector(".ytdl-clip-enable");
+    const controls = clipWrap.querySelector(".ytdl-clip-controls");
+    const badge = clipWrap.querySelector(".ytdl-clip-badge");
+    const startInput = clipWrap.querySelector('.ytdl-clip-input[data-field="start"]');
+    const endInput = clipWrap.querySelector('.ytdl-clip-input[data-field="end"]');
+    const exactCb = clipWrap.querySelector(".ytdl-clip-exact-cb");
+    const errorEl = clipWrap.querySelector(".ytdl-clip-error");
+
+    enableCb.checked = Boolean(state.clip.enabled);
+    controls.hidden = !state.clip.enabled;
+    exactCb.checked = Boolean(state.clip.exactCuts);
+
+    if (startInput.value !== state.clip.start) startInput.value = state.clip.start;
+    if (endInput.value !== state.clip.end) endInput.value = state.clip.end;
+
+    startInput.placeholder = formatInputTimestamp(0, duration);
+    endInput.placeholder = duration !== null ? formatInputTimestamp(duration, duration) : "End";
+
+    const validation = validateClipState();
+    badge.hidden = !(state.clip.enabled && validation.valid && validation.badgeText);
+    badge.textContent = validation.badgeText || "";
+
+    errorEl.hidden = !(state.clip.enabled && !validation.valid && validation.error);
+    errorEl.textContent = validation.error || "";
+
+    const startInvalid =
+      state.clip.enabled && !validation.valid && (validation.errorField === "start" || validation.errorField === "both");
+    const endInvalid =
+      state.clip.enabled && !validation.valid && (validation.errorField === "end" || validation.errorField === "both");
+    startInput.classList.toggle("ytdl-clip-input-invalid", startInvalid);
+    endInput.classList.toggle("ytdl-clip-input-invalid", endInvalid);
+
+    panel.querySelectorAll(".ytdl-body .ytdl-row").forEach((row) => {
+      const missingFfmpeg =
+        row.dataset.needsMerge === "1" && state.formats && state.formats.ffmpeg === false;
+      const clipBlocked = state.clip.enabled && !validation.valid;
+      row.disabled = Boolean(missingFfmpeg || clipBlocked);
+      if (missingFfmpeg) {
+        row.title = "ffmpeg is required to merge this video with audio";
+      } else if (clipBlocked) {
+        row.title = validation.error || "Fix clip timestamps to download";
+      } else {
+        row.title = row.dataset.baseTitle || "";
+      }
+    });
+
+    syncProgressClipBar();
+  }
+
+  function ensureProgressClipOverlay(progressBar) {
+    let overlay = progressBar.querySelector(".ytdl-yt-clip-overlay");
+    if (overlay) return overlay;
+
+    overlay = document.createElement("div");
+    overlay.className = "ytdl-yt-clip-overlay";
+    overlay.innerHTML = `
+      <div class="ytdl-yt-clip-range"></div>
+      <div class="ytdl-yt-clip-handle" data-handle="start" role="slider" aria-label="Clip start handle" tabindex="-1">
+        <span class="ytdl-yt-clip-tip"></span>
+      </div>
+      <div class="ytdl-yt-clip-handle" data-handle="end" role="slider" aria-label="Clip end handle" tabindex="-1">
+        <span class="ytdl-yt-clip-tip"></span>
+      </div>
+    `;
+
+    overlay.querySelectorAll(".ytdl-yt-clip-handle").forEach((handleEl) => {
+      ["mousedown", "click", "dblclick"].forEach((evt) => {
+        handleEl.addEventListener(evt, (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        });
+      });
+
+      handleEl.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 && event.pointerType === "mouse") return;
+        event.preventDefault();
+        event.stopPropagation();
+        const bar = overlay.closest(".ytp-progress-bar");
+        if (!bar) return;
+
+        clipDragState = {
+          handle: handleEl.dataset.handle,
+          pointerId: event.pointerId,
+          progressBar: bar,
+          overlay,
+          handleEl
+        };
+        overlay.classList.add("ytdl-yt-clip-dragging");
+        handleEl.classList.add("ytdl-yt-clip-handle-active");
+        try {
+          handleEl.setPointerCapture(event.pointerId);
+        } catch {}
+        updateClipFromPointer(event.clientX);
+      });
+    });
+
+    progressBar.appendChild(overlay);
+    return overlay;
+  }
+
+  function updateClipFromPointer(clientX) {
+    if (!clipDragState) return;
+    const duration = getVideoDuration();
+    if (!duration || duration <= 0) return;
+
+    const rect = clipDragState.progressBar.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const maxSec = Math.max(1, Math.floor(duration));
+    const targetSec = Math.round(ratio * duration);
+
+    if (clipDragState.handle === "start") {
+      const endParsed = parseTimestamp(state.clip.end, { allowInf: true });
+      const effectiveEnd =
+        endParsed.empty || endParsed.inf || endParsed.error
+          ? maxSec
+          : Math.min(maxSec, endParsed.seconds);
+      const upper = Math.max(0, effectiveEnd - 1);
+      const clamped = Math.max(0, Math.min(upper, targetSec));
+      state.clip.start = formatInputTimestamp(clamped, duration);
+    } else {
+      const startParsed = parseTimestamp(state.clip.start);
+      const effectiveStart =
+        startParsed.empty || startParsed.error ? 0 : Math.max(0, startParsed.seconds);
+      const lower = Math.min(maxSec, effectiveStart + 1);
+      const clamped = Math.max(lower, Math.min(maxSec, targetSec));
+      state.clip.end = formatInputTimestamp(clamped, duration);
+    }
+
+    syncClipUI();
+  }
+
+  function finishClipDrag(event) {
+    if (!clipDragState) return;
+    if (event && event.pointerId != null && clipDragState.pointerId !== event.pointerId) return;
+    clipDragState.overlay.classList.remove("ytdl-yt-clip-dragging");
+    clipDragState.handleEl.classList.remove("ytdl-yt-clip-handle-active");
+    try {
+      clipDragState.handleEl.releasePointerCapture(clipDragState.pointerId);
+    } catch {}
+    clipDragState = null;
+    lastClipDragAt = Date.now();
+  }
+
+  window.addEventListener("pointermove", (event) => {
+    if (!clipDragState) return;
+    if (event.pointerId != null && clipDragState.pointerId !== event.pointerId) return;
+    updateClipFromPointer(event.clientX);
+  });
+  window.addEventListener("pointerup", finishClipDrag);
+  window.addEventListener("pointercancel", finishClipDrag);
+
+  function syncProgressClipBar() {
+    const player = document.querySelector("#movie_player");
+    const existingOverlays = document.querySelectorAll(".ytdl-yt-clip-overlay");
+    const duration = getVideoDuration();
+    const shouldShow =
+      Boolean(state.clip.enabled) &&
+      isWatchPage() &&
+      !document.querySelector("ytd-miniplayer[active]") &&
+      Boolean(player && !player.classList.contains("ad-showing")) &&
+      Boolean(duration && duration > 0);
+
+    if (!shouldShow) {
+      existingOverlays.forEach((node) => node.remove());
+      return;
+    }
+
+    const progressBar = player.querySelector(".ytp-progress-bar");
+    if (!progressBar) return;
+
+    const overlay = ensureProgressClipOverlay(progressBar);
+    const rangeEl = overlay.querySelector(".ytdl-yt-clip-range");
+    const startHandle = overlay.querySelector('.ytdl-yt-clip-handle[data-handle="start"]');
+    const endHandle = overlay.querySelector('.ytdl-yt-clip-handle[data-handle="end"]');
+
+    const startParsed = parseTimestamp(state.clip.start);
+    const endParsed = parseTimestamp(state.clip.end, { allowInf: true });
+    const validation = validateClipState();
+
+    const rawStart = startParsed.empty ? 0 : startParsed.error ? 0 : startParsed.seconds;
+    const rawEnd =
+      endParsed.empty || endParsed.inf ? duration : endParsed.error ? duration : endParsed.seconds;
+
+    const clampedStart = Math.max(0, Math.min(duration, rawStart));
+    const clampedEnd = Math.max(0, Math.min(duration, rawEnd));
+
+    const startPct = (clampedStart / duration) * 100;
+    const endPct = (clampedEnd / duration) * 100;
+
+    rangeEl.style.left = `${Math.min(startPct, endPct)}%`;
+    rangeEl.style.width = `${Math.abs(endPct - startPct)}%`;
+
+    startHandle.style.left = `${startPct}%`;
+    startHandle.querySelector(".ytdl-yt-clip-tip").textContent = formatInputTimestamp(
+      clampedStart,
+      duration
+    );
+
+    endHandle.style.left = `${endPct}%`;
+    endHandle.querySelector(".ytdl-yt-clip-tip").textContent = formatInputTimestamp(
+      clampedEnd,
+      duration
+    );
+
+    overlay.classList.toggle("ytdl-yt-clip-invalid", !validation.valid);
   }
 
   function buildMessageState(title, text) {
@@ -385,26 +1061,49 @@
   }
 
   function buildErrorState() {
-    const offline = state.error === errorText("offline") || state.error === errorText("timeout");
+    const contextInvalidated = isContextInvalidated(state.error);
+    const setupIssue = !contextInvalidated && isSetupError(state.errorCode, state.error);
+    const hostLost =
+      !contextInvalidated && (state.errorCode === "host_exited" || state.errorCode === "timeout");
+    const extId =
+      (!contextInvalidated && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) ||
+      "<EXTENSION_ID>";
+
     const wrap = document.createElement("div");
     wrap.className = "ytdl-empty";
     wrap.innerHTML = `
-      <span class="ytdl-empty-icon">${offline ? ICON_CLOUD_OFF : ICON_ALERT}</span>
+      <span class="ytdl-empty-icon">${setupIssue || hostLost ? ICON_CLOUD_OFF : ICON_ALERT}</span>
       <span class="ytdl-empty-title"></span>
       <p class="ytdl-empty-text"></p>
-      ${offline ? '<code class="ytdl-empty-code">server\\start.bat</code>' : ""}
+      ${setupIssue ? '<code class="ytdl-empty-code"></code>' : ""}
       <div class="ytdl-empty-actions">
-        <button class="ytdl-btn" type="button" data-action="retry">Retry</button>
-        ${offline ? '<button class="ytdl-btn ytdl-btn-ghost" type="button" data-action="setup">Setup guide</button>' : ""}
+        <button class="ytdl-btn" type="button" data-action="${contextInvalidated ? "reload" : "retry"}">${contextInvalidated ? "Reload page" : "Retry"}</button>
+        ${setupIssue ? '<button class="ytdl-btn ytdl-btn-ghost" type="button" data-action="setup">Setup guide</button>' : ""}
       </div>
     `;
-    wrap.querySelector(".ytdl-empty-title").textContent = offline
-      ? "Companion app is offline"
-      : "Couldn't load formats";
-    wrap.querySelector(".ytdl-empty-text").textContent = offline
-      ? "Start the local helper once, keep it running, then retry. Setup steps are in the extension popup."
-      : state.error;
-    wrap.querySelector('[data-action="retry"]').addEventListener("click", () => loadFormats());
+    wrap.querySelector(".ytdl-empty-title").textContent = contextInvalidated
+      ? "Extension was reloaded"
+      : setupIssue
+        ? "Native host not registered"
+        : hostLost
+          ? "Native host disconnected"
+          : "Couldn't load formats";
+    wrap.querySelector(".ytdl-empty-text").textContent = contextInvalidated
+      ? "Refresh this YouTube tab to reconnect to the updated extension."
+      : setupIssue
+        ? "Register the local companion once in PowerShell with your Extension ID, then click Retry."
+        : state.error;
+    const codeEl = wrap.querySelector(".ytdl-empty-code");
+    if (codeEl) {
+      codeEl.textContent = `.\\host\\install-host.ps1 ${extId}`;
+    }
+    const primaryAction = wrap.querySelector('[data-action="reload"], [data-action="retry"]');
+    if (primaryAction) {
+      primaryAction.addEventListener("click", () => {
+        if (contextInvalidated) location.reload();
+        else loadFormats();
+      });
+    }
     const guide = wrap.querySelector('[data-action="setup"]');
     if (guide) {
       guide.addEventListener("click", () => send({ type: "YTDL_OPEN_SETUP" }));
@@ -417,9 +1116,12 @@
     const row = document.createElement("button");
     row.type = "button";
     row.className = "ytdl-row";
-    row.title = format.formatNote || format.quality || "";
+    const baseTitle = format.formatNote || format.quality || "";
+    row.dataset.baseTitle = baseTitle;
+    row.title = baseTitle;
 
     const needsMerge = !isAudio && format.kind === "video";
+    row.dataset.needsMerge = needsMerge ? "1" : "0";
     if (needsMerge && state.formats && state.formats.ffmpeg === false) {
       row.disabled = true;
       row.title = "ffmpeg is required to merge this video with audio";
@@ -439,18 +1141,20 @@
     const chips = document.createElement("span");
     chips.className = "ytdl-chips";
 
-    const addChip = (text, accent) => {
+    const addChip = (text, extraClass) => {
       const chip = document.createElement("span");
-      chip.className = `ytdl-chip${accent ? " ytdl-chip-accent" : ""}`;
+      chip.className = `ytdl-chip${extraClass ? ` ${extraClass}` : ""}`;
       chip.textContent = text;
       chips.appendChild(chip);
     };
 
+    const resBadge = resolutionBadge(format);
+    if (resBadge) addChip(resBadge.label, resBadge.cls);
     addChip(String(format.ext || "").toUpperCase());
     addChip(codecLabel(format));
     if (!isAudio && format.fps && format.fps > 30) addChip(`${format.fps} FPS`);
     if (!isAudio && format.dynamicRange && /HDR|HLG|PQ/i.test(format.dynamicRange)) addChip("HDR");
-    if (!isAudio && format.kind === "av") addChip("WITH AUDIO", true);
+    if (!isAudio && format.kind === "av") addChip("WITH AUDIO", "ytdl-chip-accent");
 
     const sub = document.createElement("span");
     sub.className = "ytdl-sub";
@@ -482,46 +1186,60 @@
       showToast("A download is already in progress", true);
       return;
     }
-    if (
-      format.kind === "video" &&
-      state.formats &&
-      state.formats.ffmpeg === false
-    ) {
+    if (format.kind === "video" && state.formats && state.formats.ffmpeg === false) {
       showToast("ffmpeg is required to merge video with audio", true);
       return;
     }
 
-    const label =
+    const clipValidation = validateClipState();
+    if (clipValidation.active && !clipValidation.valid) {
+      showToast(clipValidation.error || "Fix clip timestamps before downloading", true);
+      return;
+    }
+
+    const baseLabel =
       format.kind === "audio"
         ? `${audioLabel(format)} audio`
-        : `${format.height}p${format.fps && format.fps > 30 ? format.fps : ""}`;
+        : `${format.height ? `${format.height}p` : "Video"}${format.fps && format.fps > 30 ? format.fps : ""}`;
+    const label = clipValidation.active ? `${baseLabel} · clip` : baseLabel;
 
     const job = {
       active: true,
       id: null,
+      downloadId: null,
       label,
+      isClip: clipValidation.active,
       percent: 0,
       state: "starting",
       speed: "",
       eta: "",
-      filename: ""
+      filename: "",
+      filePath: ""
     };
     state.job = job;
     updateButtonBusy();
     renderFooter();
 
-    const response = await send({
+    const payload = {
       type: "YTDL_START",
       url: `https://www.youtube.com/watch?v=${state.videoId}`,
       formatId: format.id,
       kind: format.kind,
+      ext: format.ext,
       title: (state.formats && state.formats.title) || ""
-    });
+    };
+    if (clipValidation.active && clipValidation.clip) {
+      payload.clip = clipValidation.clip;
+      const duration = getVideoDuration();
+      if (duration) payload.duration = duration;
+    }
+
+    const response = await send(payload);
 
     if (state.job !== job) return;
 
     if (!response.ok) {
-      if (job.active) failJob(response.error);
+      if (job.active) failJob(response.error, response.code);
       return;
     }
 
@@ -534,117 +1252,36 @@
     job.id = jobId;
     if (!job.active) {
       send({ type: "YTDL_CANCEL", jobId });
-      return;
     }
-    pollJob(jobId);
-  }
-
-  async function pollJob(jobId) {
-    const token = ++state.pollToken;
-    const startedAt = Date.now();
-
-    while (state.job && state.job.id === jobId && state.job.active) {
-      const response = await send({ type: "YTDL_STATUS", jobId });
-      if (token !== state.pollToken) return;
-
-      if (!response.ok) {
-        if (Date.now() - startedAt > 25000) {
-          failJob(response.error);
-          return;
-        }
-        await delay(1000);
-        continue;
-      }
-
-      const job = response.data;
-      state.job.percent = Number(job.percent) || 0;
-      state.job.state = job.state || "downloading";
-      state.job.speed = job.speed || "";
-      state.job.eta = job.eta || "";
-      state.job.filename = job.filename || "";
-      renderFooter();
-
-      if (job.state === "done") {
-        const save = await send({
-          type: "YTDL_SAVE",
-          jobId,
-          filename: job.filename
-        });
-        if (!save.ok) {
-          failJob(save.error);
-          return;
-        }
-
-        state.job.state = "saving";
-        state.job.percent = 100;
-        renderFooter();
-
-        if (save.downloadId == null) {
-          markSaved();
-          return;
-        }
-
-        const finished = await waitForDownload(save.downloadId, jobId);
-        if (!finished) {
-          failJob("The file could not be saved to Downloads");
-          return;
-        }
-        markSaved();
-        return;
-      }
-
-      if (job.state === "cancelled") {
-        markCancelled();
-        return;
-      }
-
-      if (job.state === "error") {
-        failJob(job.error || "Download failed");
-        return;
-      }
-
-      await delay(800);
-    }
-  }
-
-  async function waitForDownload(downloadId, jobId) {
-    for (let attempt = 0; attempt < 240; attempt += 1) {
-      if (!state.job || state.job.id !== jobId) return false;
-      const response = await send({ type: "YTDL_DOWNLOAD_STATE", downloadId });
-      if (response.ok && response.data) {
-        if (response.data.state === "complete") return true;
-        if (response.data.state === "interrupted") return false;
-      }
-      await delay(500);
-    }
-    return false;
   }
 
   function markSaved() {
     if (!state.job) return;
-    state.job.active = false;
-    state.job.state = "saved";
-    state.job.percent = 100;
+    const savedJob = state.job;
+    savedJob.active = false;
+    savedJob.state = "saved";
+    savedJob.percent = 100;
     updateButtonBusy();
     renderFooter();
     showToast("Saved to Downloads");
     setTimeout(() => {
-      if (state.job && state.job.state === "saved") {
+      if (state.job === savedJob && savedJob.state === "saved") {
         state.job = null;
         renderFooter();
       }
-    }, 5000);
+    }, 8000);
   }
 
   function markCancelled() {
     if (!state.job) return;
-    state.job.active = false;
-    state.job.state = "cancelled";
+    const cancelledJob = state.job;
+    cancelledJob.active = false;
+    cancelledJob.state = "cancelled";
     updateButtonBusy();
     renderFooter();
     showToast("Download cancelled");
     setTimeout(() => {
-      if (state.job && state.job.state === "cancelled") {
+      if (state.job === cancelledJob && cancelledJob.state === "cancelled") {
         state.job = null;
         renderFooter();
       }
@@ -657,7 +1294,6 @@
     const jobId = job.id;
     job.active = false;
     job.state = "cancelled";
-    state.pollToken += 1;
     updateButtonBusy();
     renderFooter();
     if (jobId) {
@@ -685,6 +1321,7 @@
     const pct = panel.querySelector(".ytdl-progress-pct");
     const fill = panel.querySelector(".ytdl-progress-fill");
     const cancel = panel.querySelector(".ytdl-cancel");
+    const openFolder = panel.querySelector(".ytdl-open-folder");
 
     if (!state.job) {
       foot.hidden = true;
@@ -694,8 +1331,16 @@
     foot.hidden = false;
     const job = state.job;
     const cancellable =
-      job.active && (job.state === "starting" || job.state === "downloading" || job.state === "processing");
+      job.active &&
+      (job.state === "starting" ||
+        job.state === "clipping" ||
+        job.state === "downloading" ||
+        job.state === "processing");
     cancel.hidden = !cancellable;
+    if (openFolder) {
+      openFolder.hidden = job.state !== "saved";
+    }
+
     let text = "";
     let indeterminate = false;
     let percent = Math.max(0, Math.min(100, job.percent || 0));
@@ -705,20 +1350,23 @@
         text = `Preparing ${job.label}…`;
         indeterminate = true;
         break;
+      case "clipping":
       case "downloading": {
         const extras = [];
         if (job.speed) extras.push(job.speed);
         if (job.eta) extras.push(`ETA ${job.eta}`);
-        text = `Downloading ${job.label}${extras.length ? " · " + extras.join(" · ") : ""}`;
+        const verb = job.state === "clipping" ? "Clipping" : "Downloading";
+        text = `${verb} ${job.label}${extras.length ? " · " + extras.join(" · ") : ""}`;
+        indeterminate = percent <= 0 && !job.speed && !job.eta;
         break;
       }
       case "processing":
-        text = "Merging audio and video…";
+        text = job.isClip ? "Merging & finalizing clip…" : "Merging audio and video…";
         indeterminate = true;
         break;
       case "done":
       case "saving":
-        text = "Saving to Downloads…";
+        text = "Saving via Chrome Downloads…";
         indeterminate = true;
         break;
       case "saved":
@@ -737,8 +1385,10 @@
     }
 
     label.textContent = text;
-    pct.textContent =
-      job.state === "downloading" || job.state === "saved" ? `${Math.round(percent)}%` : "";
+    const showPct =
+      job.state === "saved" ||
+      ((job.state === "downloading" || job.state === "clipping") && percent > 0);
+    pct.textContent = showPct ? `${Math.round(percent)}%` : "";
     fill.style.width = `${percent}%`;
     fill.classList.toggle("ytdl-indeterminate", indeterminate);
   }
@@ -760,20 +1410,26 @@
     const videoId = currentVideoId();
     if (videoId === state.videoId) {
       ensureButton();
+      scheduleWarmFormats();
       return;
     }
     closePanel();
     state.videoId = videoId;
     state.formats = null;
     state.error = null;
+    state.errorCode = null;
     state.loading = false;
     state.activeTab = "video";
     state.loadToken += 1;
+    resetClipState();
+    syncProgressClipBar();
+    updateButtonBusy();
     const stalePanel = document.querySelector(".ytdl-panel");
     if (stalePanel) stalePanel.remove();
     state.panel = null;
     setTimeout(ensureButton, 250);
     setTimeout(ensureButton, 1200);
+    scheduleWarmFormats();
   }
 
   document.addEventListener("yt-navigate-finish", onNavigate);
@@ -792,9 +1448,14 @@
     "click",
     (event) => {
       if (!state.open) return;
+      if (Date.now() - lastClipDragAt < 200) return;
       const panel = state.panel || document.querySelector(".ytdl-panel");
       if (!panel) return;
-      if (panel.contains(event.target) || (event.target.closest && event.target.closest(".ytdl-button"))) {
+      if (
+        panel.contains(event.target) ||
+        (event.target.closest &&
+          (event.target.closest(".ytdl-button") || event.target.closest(".ytdl-yt-clip-overlay")))
+      ) {
         return;
       }
       closePanel();
@@ -804,4 +1465,5 @@
 
   setInterval(ensureButton, 1000);
   ensureButton();
+  scheduleWarmFormats();
 })();

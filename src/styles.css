@@ -1,19 +1,26 @@
+#movie_player .ytp-chrome-controls .ytp-button.ytdl-button,
 .ytp-button.ytdl-button {
   position: relative;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 44px;
+  width: 48px;
   height: 100%;
   padding: 0;
+  margin: 0;
   border: 0;
   background: transparent;
   color: #fff;
-  opacity: 0.9;
+  line-height: 0;
+  vertical-align: top;
+  opacity: 0.92;
   cursor: pointer;
-  transition: opacity 0.15s ease;
+  transition: opacity 0.15s ease, transform 0.15s ease;
 }
 
+#movie_player .ytp-chrome-controls .ytp-button.ytdl-button:hover,
+#movie_player .ytp-chrome-controls .ytp-button.ytdl-button:focus-visible,
 .ytp-button.ytdl-button:hover,
 .ytp-button.ytdl-button:focus-visible {
   opacity: 1;
@@ -21,23 +28,33 @@
 }
 
 .ytp-button.ytdl-button svg {
-  width: 24px;
-  height: 24px;
+  display: block;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
   fill: currentColor;
   pointer-events: none;
+  transition: transform 0.18s ease, opacity 0.18s ease;
+}
+
+.ytp-button.ytdl-button.ytdl-busy svg {
+  transform: scale(0.84);
+  opacity: 0.9;
 }
 
 .ytp-button.ytdl-button.ytdl-busy::after {
   content: "";
   position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 30px;
-  height: 30px;
-  margin: -15px 0 0 -15px;
+  box-sizing: border-box;
+  inset: 0;
+  margin: auto;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.22);
-  border-top-color: #64d2ff;
+  border: 2px solid rgba(255, 255, 255, 0.18);
+  border-top-color: #7484ff;
+  border-right-color: #f2679e;
+  pointer-events: none;
   animation: ytdl-spin 0.8s linear infinite;
 }
 
@@ -108,10 +125,18 @@
 
 .ytdl-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
   padding: 13px 14px 11px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ytdl-head-icon {
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 6px rgba(116, 132, 255, 0.35));
 }
 
 .ytdl-head-text {
@@ -210,6 +235,295 @@
   color: rgba(255, 255, 255, 0.7);
 }
 
+.ytdl-clip[hidden],
+.ytdl-clip-controls[hidden],
+.ytdl-clip-badge[hidden],
+.ytdl-clip-error[hidden] {
+  display: none;
+}
+
+.ytdl-clip {
+  margin: 8px 10px 0;
+  padding: 7px 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 9px;
+}
+
+.ytdl-clip-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ytdl-clip-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ytdl-clip-enable {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ytdl-clip-switch {
+  position: relative;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.ytdl-clip-switch::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 12px;
+  height: 12px;
+  background: rgba(255, 255, 255, 0.88);
+  border-radius: 50%;
+  transition: transform 0.16s ease;
+}
+
+.ytdl-clip-enable:checked + .ytdl-clip-switch {
+  background: var(--ytdl-accent);
+  border-color: rgba(100, 210, 255, 0.45);
+}
+
+.ytdl-clip-enable:checked + .ytdl-clip-switch::after {
+  transform: translateX(12px);
+  background: #fff;
+}
+
+.ytdl-clip-enable:focus-visible + .ytdl-clip-switch {
+  outline: 2px solid var(--ytdl-accent-soft);
+  outline-offset: 2px;
+}
+
+.ytdl-clip-badge {
+  padding: 2px 7px;
+  color: #8ecbff;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(10, 132, 255, 0.16);
+  border: 1px solid rgba(10, 132, 255, 0.3);
+  border-radius: 999px;
+}
+
+.ytdl-clip-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ytdl-clip-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ytdl-clip-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.ytdl-clip-label {
+  display: block;
+  margin-bottom: 4px;
+  color: rgba(255, 255, 255, 0.52);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.ytdl-clip-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ytdl-clip-input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  padding: 5px 7px;
+  color: #fff;
+  font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  outline: none;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.ytdl-clip-input::placeholder {
+  color: rgba(255, 255, 255, 0.34);
+}
+
+.ytdl-clip-input:focus {
+  border-color: var(--ytdl-accent-soft);
+  background: rgba(0, 0, 0, 0.42);
+}
+
+.ytdl-clip-input.ytdl-clip-input-invalid {
+  border-color: rgba(255, 90, 90, 0.72);
+  background: rgba(255, 69, 58, 0.12);
+}
+
+.ytdl-clip-now {
+  flex: 0 0 auto;
+  padding: 5px 8px;
+  color: rgba(255, 255, 255, 0.8);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.ytdl-clip-now:hover {
+  color: #fff;
+  background: rgba(10, 132, 255, 0.24);
+  border-color: rgba(100, 210, 255, 0.38);
+}
+
+.ytdl-clip-now:active {
+  transform: scale(0.97);
+}
+
+.ytdl-clip-exact {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ytdl-clip-exact-cb {
+  margin: 0;
+  accent-color: var(--ytdl-accent);
+  cursor: pointer;
+}
+
+.ytdl-clip-error {
+  margin: 0;
+  padding: 5px 8px;
+  color: #ff9f9b;
+  font-size: 11px;
+  line-height: 1.35;
+  background: rgba(255, 69, 58, 0.14);
+  border: 1px solid rgba(255, 69, 58, 0.32);
+  border-radius: 7px;
+}
+
+.ytdl-yt-clip-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 44;
+  pointer-events: none;
+}
+
+.ytdl-yt-clip-range {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  background: linear-gradient(90deg, rgba(10, 132, 255, 0.72), rgba(100, 210, 255, 0.72));
+  border-top: 1px solid rgba(155, 224, 255, 0.9);
+  border-bottom: 1px solid rgba(155, 224, 255, 0.9);
+  box-shadow: 0 0 10px rgba(10, 132, 255, 0.55);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.ytdl-yt-clip-overlay.ytdl-yt-clip-invalid .ytdl-yt-clip-range {
+  background: rgba(255, 69, 58, 0.55);
+  border-color: rgba(255, 130, 125, 0.85);
+  box-shadow: 0 0 10px rgba(255, 69, 58, 0.45);
+}
+
+.ytdl-yt-clip-handle {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 16px;
+  background: #64d2ff;
+  border: 1.5px solid #fff;
+  border-radius: 4px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+  transform: translate(-50%, -50%);
+  cursor: ew-resize;
+  pointer-events: auto;
+  touch-action: none;
+  transition: transform 0.12s ease, background 0.12s ease, height 0.12s ease;
+}
+
+.ytdl-yt-clip-handle::before {
+  content: "";
+  position: absolute;
+  inset: -6px -7px;
+}
+
+.ytdl-yt-clip-handle:hover,
+.ytdl-yt-clip-handle.ytdl-yt-clip-handle-active {
+  height: 19px;
+  background: #fff;
+  transform: translate(-50%, -50%) scaleX(1.15);
+}
+
+.ytdl-yt-clip-overlay.ytdl-yt-clip-invalid .ytdl-yt-clip-handle {
+  background: #ff6b6b;
+}
+
+.ytdl-yt-clip-tip {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  padding: 2px 6px;
+  color: #fff;
+  font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  white-space: nowrap;
+  background: rgba(20, 20, 24, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 5px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  transform: translateX(-50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+
+.ytdl-yt-clip-handle:hover .ytdl-yt-clip-tip,
+.ytdl-yt-clip-handle.ytdl-yt-clip-handle-active .ytdl-yt-clip-tip,
+.ytdl-yt-clip-overlay.ytdl-yt-clip-dragging .ytdl-yt-clip-tip {
+  opacity: 1;
+}
+
 .ytdl-banner {
   margin: 9px 10px 0;
   padding: 8px 10px;
@@ -262,20 +576,21 @@
   gap: 10px;
   width: 100%;
   margin: 0;
-  padding: 9px 9px;
+  padding: 9px 10px;
   color: inherit;
   font-family: inherit;
   text-align: left;
   background: transparent;
-  border: 0;
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: 9px;
   cursor: pointer;
-  transition: background 0.12s ease;
+  transition: background 0.14s ease, border-color 0.14s ease;
 }
 
 .ytdl-row:hover,
 .ytdl-row:focus-visible {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.08);
   outline: none;
 }
 
@@ -338,10 +653,46 @@
   border-color: rgba(10, 132, 255, 0.3);
 }
 
+.ytdl-chip.ytdl-chip-uhd {
+  color: #ffd38a;
+  font-weight: 700;
+  background: linear-gradient(135deg, rgba(242, 103, 158, 0.2), rgba(255, 184, 108, 0.18));
+  border-color: rgba(255, 184, 108, 0.38);
+}
+
+.ytdl-chip.ytdl-chip-qhd {
+  color: #c8bfff;
+  font-weight: 700;
+  background: rgba(116, 132, 255, 0.2);
+  border-color: rgba(116, 132, 255, 0.4);
+}
+
+.ytdl-chip.ytdl-chip-fhd {
+  color: #7ad7ff;
+  font-weight: 700;
+  background: rgba(10, 132, 255, 0.18);
+  border-color: rgba(100, 210, 255, 0.36);
+}
+
+.ytdl-chip.ytdl-chip-hd {
+  color: #8ae7cb;
+  font-weight: 600;
+  background: rgba(46, 204, 113, 0.14);
+  border-color: rgba(46, 204, 113, 0.3);
+}
+
+.ytdl-chip.ytdl-chip-sd {
+  color: rgba(255, 255, 255, 0.72);
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
 .ytdl-sub {
+  display: block;
   margin-top: 3px;
   overflow: hidden;
-  color: rgba(255, 255, 255, 0.44);
+  color: rgba(255, 255, 255, 0.48);
   font-size: 10.5px;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -576,7 +927,7 @@
 .ytdl-progress-fill {
   width: 0;
   height: 100%;
-  background: linear-gradient(90deg, var(--ytdl-accent), var(--ytdl-accent-soft));
+  background: linear-gradient(90deg, #7484ff, #f2679e);
   border-radius: 4px;
   transition: width 0.3s ease;
 }
@@ -595,7 +946,8 @@
   }
 }
 
-.ytdl-cancel {
+.ytdl-cancel,
+.ytdl-open-folder {
   flex: 0 0 auto;
   padding: 6px 11px;
   color: rgba(255, 255, 255, 0.82);
@@ -615,7 +967,14 @@
   border-color: rgba(255, 69, 58, 0.35);
 }
 
-.ytdl-cancel[hidden] {
+.ytdl-open-folder:hover {
+  color: #fff;
+  background: rgba(10, 132, 255, 0.28);
+  border-color: rgba(100, 210, 255, 0.4);
+}
+
+.ytdl-cancel[hidden],
+.ytdl-open-folder[hidden] {
   display: none;
 }
 
@@ -681,7 +1040,13 @@
   .ytdl-dl,
   .ytdl-close,
   .ytdl-btn,
-  .ytdl-cancel {
+  .ytdl-cancel,
+  .ytdl-clip-switch,
+  .ytdl-clip-switch::after,
+  .ytdl-clip-input,
+  .ytdl-clip-now,
+  .ytdl-yt-clip-handle,
+  .ytdl-yt-clip-tip {
     transition: none;
   }
 
