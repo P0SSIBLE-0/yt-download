@@ -371,8 +371,23 @@
     state.errorCode = null;
     state.formats = null;
     state.showAllFormats = false;
-    YTDL.updateButtonBusy();
-    render();
+
+    const preview =
+      typeof YTDL.fetchPageFormats === "function" ? await YTDL.fetchPageFormats(videoId) : null;
+    if (token !== state.loadToken || state.videoId !== videoId) return;
+
+    if (preview && Array.isArray(preview.formats) && preview.formats.length) {
+      state.loading = false;
+      state.formats = preview;
+      const hasVideo = preview.formats.some((format) => format.kind !== "audio");
+      state.activeTab = hasVideo ? "video" : "audio";
+      state.staggerNextRows = true;
+      YTDL.updateButtonBusy();
+      render();
+    } else {
+      YTDL.updateButtonBusy();
+      render();
+    }
 
     const response = await YTDL.fetchFormats(videoId);
 
@@ -381,16 +396,23 @@
     state.loading = false;
     YTDL.updateButtonBusy();
     if (response.ok && response.data && Array.isArray(response.data.formats)) {
+      const hadPreview = Boolean(state.formats && state.formats._isPreview);
       state.formats = response.data;
-      const hasVideo = response.data.formats.some((format) => format.kind !== "audio");
-      state.activeTab = hasVideo ? "video" : "audio";
-      state.showAllFormats = false;
-      state.staggerNextRows = true;
-    } else {
+      if (!hadPreview) {
+        const hasVideo = response.data.formats.some((format) => format.kind !== "audio");
+        state.activeTab = hasVideo ? "video" : "audio";
+        state.showAllFormats = false;
+        state.staggerNextRows = true;
+      } else {
+        state.staggerNextRows = false;
+        state.animateTabBody = false;
+      }
+      render();
+    } else if (!state.formats) {
       state.error = errorText(response.error);
       state.errorCode = response.code || null;
+      render();
     }
-    render();
   }
 
   function buildMessageState(title, text) {

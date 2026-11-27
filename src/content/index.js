@@ -164,6 +164,35 @@
     return request;
   }
 
+  let pageBridgeSeq = 0;
+
+  function fetchPageFormats(videoId) {
+    return new Promise((resolve) => {
+      const reqId = `pb-${++pageBridgeSeq}`;
+      const timer = setTimeout(() => {
+        window.removeEventListener("message", onMessage);
+        resolve(null);
+      }, 150);
+
+      function onMessage(event) {
+        if (
+          event.source !== window ||
+          !event.data ||
+          event.data.type !== "YTDL_PAGE_PLAYER_RES" ||
+          event.data.reqId !== reqId
+        ) {
+          return;
+        }
+        clearTimeout(timer);
+        window.removeEventListener("message", onMessage);
+        resolve(YTDL.normalizePagePlayerData(event.data.data));
+      }
+
+      window.addEventListener("message", onMessage);
+      window.postMessage({ type: "YTDL_PAGE_PLAYER_REQ", reqId, videoId }, "*");
+    });
+  }
+
   function scheduleWarmFormats() {
     if (warmTimer) {
       clearTimeout(warmTimer);
@@ -177,11 +206,12 @@
       if (YTDL.isVideoPage() && YTDL.currentVideoId() === videoId && !YTDL.cachedFormats(videoId)) {
         fetchFormats(videoId);
       }
-    }, 350);
+    }, 0);
   }
 
   YTDL.send = send;
   YTDL.fetchFormats = fetchFormats;
+  YTDL.fetchPageFormats = fetchPageFormats;
   YTDL.scheduleWarmFormats = scheduleWarmFormats;
   YTDL.handleJobEvent = handleJobEvent;
 

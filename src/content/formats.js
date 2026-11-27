@@ -271,7 +271,104 @@
     );
   }
 
+  function normalizePagePlayerData(raw) {
+    if (!raw || !raw.id) return null;
+    const duration = Number(raw.duration) || 0;
+    const seen = new Set();
+    const formats = [];
+
+    const ingest = (item, isMuxed) => {
+      if (!item || !item.itag || item.isDrc) return;
+      const id = String(item.itag);
+      if (seen.has(id)) return;
+      seen.add(id);
+
+      const mime = String(item.mimeType || "");
+      const typeMatch = mime.match(/^([^/;]+)\/([^;]+)/i);
+      const mediaType = typeMatch ? typeMatch[1].toLowerCase() : "";
+      const rawExt = typeMatch ? typeMatch[2].toLowerCase() : "mp4";
+      const codecsMatch = mime.match(/codecs="([^"]+)"/i);
+      const codecs = codecsMatch ? codecsMatch[1].split(",").map((c) => c.trim()) : [];
+
+      const isAudio = mediaType === "audio";
+      const kind = isMuxed ? "av" : isAudio ? "audio" : "video";
+      const ext = isAudio && rawExt === "mp4" ? "m4a" : rawExt;
+
+      let vcodec = "none";
+      let acodec = "none";
+      if (kind === "av") {
+        vcodec = codecs[0] || "avc1";
+        acodec = codecs[1] || "mp4a.40.2";
+      } else if (kind === "video") {
+        vcodec = codecs[0] || "avc1";
+      } else {
+        acodec = codecs[0] || "mp4a.40.2";
+      }
+
+      const tbr = item.averageBitrate
+        ? Math.round(item.averageBitrate / 1000)
+        : item.bitrate
+          ? Math.round(item.bitrate / 1000)
+          : null;
+      let filesize = item.contentLength ? Number(item.contentLength) : null;
+      let filesizeEstimated = false;
+      if (!filesize && duration && tbr) {
+        filesize = Math.round(((tbr * 1000) / 8) * duration);
+        filesizeEstimated = true;
+      }
+
+      formats.push({
+        id,
+        ext,
+        kind,
+        height: item.height || null,
+        width: item.width || null,
+        fps: item.fps || null,
+        vcodec,
+        acodec,
+        dynamicRange: null,
+        filesize,
+        filesizeEstimated,
+        tbr,
+        abr: isAudio ? tbr : null,
+        formatNote: item.qualityLabel || item.audioQuality || "",
+        quality: "",
+        protocol: "https"
+      });
+    };
+
+    for (const f of raw.formats || []) ingest(f, true);
+    for (const f of raw.adaptiveFormats || []) ingest(f, false);
+    if (!formats.length) return null;
+
+    const subtitles = [];
+    const automatic_captions = [];
+    for (const track of raw.captionTracks || []) {
+      if (!track || !track.languageCode) continue;
+      const entry = {
+        code: String(track.languageCode).slice(0, 24),
+        name: String(track.name || track.languageCode).slice(0, 80)
+      };
+      if (track.kind === "asr") automatic_captions.push(entry);
+      else subtitles.push(entry);
+    }
+
+    return {
+      id: raw.id,
+      title: String(raw.title || "YouTube video").slice(0, 300),
+      uploader: String(raw.uploader || "").slice(0, 160),
+      duration: raw.duration || null,
+      thumbnail: raw.thumbnail || null,
+      isLive: Boolean(raw.isLive),
+      subtitles,
+      automatic_captions,
+      formats,
+      _isPreview: true
+    };
+  }
+
   YTDL.fmtSize = fmtSize;
+  YTDL.normalizePagePlayerData = normalizePagePlayerData;
   YTDL.audioLabel = audioLabel;
   YTDL.effectiveHeight = effectiveHeight;
   YTDL.resolutionTier = resolutionTier;
