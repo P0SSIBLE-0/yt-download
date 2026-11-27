@@ -469,6 +469,27 @@ async function handleExtensionMessage(msg, sender, contentPort = null) {
       );
     }
 
+    case "YTDL_SAVE_TEXT_ASSET": {
+      const content = typeof msg.content === "string" ? msg.content : "";
+      if (!content) return { ok: false, error: "Empty asset content" };
+      const filename = sanitizeFilename(msg.filename, "subtitles.srt");
+      const url = `data:text/plain;charset=utf-8,${encodeURIComponent(content)}`;
+      try {
+        const downloadId = await chrome.downloads.download({
+          url,
+          filename,
+          saveAs: false,
+          conflictAction: "uniquify"
+        });
+        if (typeof downloadId !== "number") {
+          return { ok: false, error: "Chrome did not return a downloadId" };
+        }
+        return { ok: true, data: { downloadId, filename } };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err) };
+      }
+    }
+
     case "YTDL_STATUS":
       if (!validJobId(msg.jobId)) return { ok: false, error: "invalid_job_id" };
       return sendToNative("status", { jobId: msg.jobId }, 5000);

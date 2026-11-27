@@ -244,6 +244,7 @@
         key: `manual:${item.code}`,
         code: item.code,
         auto: false,
+        baseUrl: item.baseUrl || "",
         label: item.name && item.name !== item.code ? item.name : item.code
       });
     }
@@ -254,6 +255,7 @@
         key: `auto:${item.code}`,
         code: item.code,
         auto: true,
+        baseUrl: item.baseUrl || "",
         label: /\(auto/i.test(base) ? base : `${base} (Auto)`
       });
     }
@@ -347,7 +349,8 @@
       if (!track || !track.languageCode) continue;
       const entry = {
         code: String(track.languageCode).slice(0, 24),
-        name: String(track.name || track.languageCode).slice(0, 80)
+        name: String(track.name || track.languageCode).slice(0, 80),
+        baseUrl: typeof track.baseUrl === "string" ? track.baseUrl : ""
       };
       if (track.kind === "asr") automatic_captions.push(entry);
       else subtitles.push(entry);

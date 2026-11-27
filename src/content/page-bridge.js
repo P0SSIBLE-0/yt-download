@@ -66,6 +66,7 @@
         ? captionsRenderer.captionTracks.map((t) => ({
             languageCode: t.languageCode || "",
             kind: t.kind || "",
+            baseUrl: typeof t.baseUrl === "string" ? t.baseUrl : "",
             name:
               (t.name && (t.name.simpleText || (t.name.runs && t.name.runs[0] && t.name.runs[0].text))) ||
               t.languageCode ||

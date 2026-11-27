@@ -11,6 +11,59 @@
     ICON_CROSSHAIR: YTDL.icons.CROSSHAIR
   };
 
+  const subtitleUrlMap = new Map();
+
+  function cacheSubtitleUrls(formatsData) {
+    subtitleUrlMap.clear();
+    if (!formatsData) return;
+    for (const list of [formatsData.subtitles, formatsData.automatic_captions]) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (item && item.code && item.baseUrl) {
+          subtitleUrlMap.set(item.code, item.baseUrl);
+        }
+      }
+    }
+  }
+
+  function formatSrtTime(ms) {
+    const total = Math.max(0, Math.floor(ms));
+    const h = Math.floor(total / 3600000);
+    const m = Math.floor((total % 3600000) / 60000);
+    const s = Math.floor((total % 60000) / 1000);
+    const rem = total % 1000;
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(rem).padStart(3, "0")}`;
+  }
+
+  function json3ToSrt(data) {
+    if (!data || !Array.isArray(data.events)) return "";
+    const blocks = [];
+    let index = 1;
+    for (const ev of data.events) {
+      if (!ev || !Array.isArray(ev.segs) || !Number.isFinite(ev.tStartMs)) continue;
+      const text = ev.segs
+        .map((s) => (s && s.utf8) || "")
+        .join("")
+        .replace(/\r?\n/g, " ")
+        .trim();
+      if (!text) continue;
+      const start = ev.tStartMs;
+      const end = start + (Number.isFinite(ev.dDurationMs) && ev.dDurationMs > 0 ? ev.dDurationMs : 2000);
+      blocks.push(`${index}\n${formatSrtTime(start)} --> ${formatSrtTime(end)}\n${text}`);
+      index += 1;
+    }
+    return blocks.length ? `${blocks.join("\n\n")}\n` : "";
+  }
+
+  async function tryFetchSrtInBrowser(baseUrl) {
+    if (!baseUrl || !/^https:\/\/[^/]*youtube\.com\//i.test(baseUrl)) return "";
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    const res = await fetch(`${baseUrl}${sep}fmt=json3`, { credentials: "include" });
+    if (!res.ok) return "";
+    const json = await res.json();
+    return json3ToSrt(json);
+  }
+
   function errorText(code) {
     if (code === "timeout") return "Native host timed out";
     if (code === "offline") return "Native host is unavailable";
@@ -377,6 +430,7 @@
     if (token !== state.loadToken || state.videoId !== videoId) return;
 
     if (preview && Array.isArray(preview.formats) && preview.formats.length) {
+      cacheSubtitleUrls(preview);
       state.loading = false;
       state.formats = preview;
       const hasVideo = preview.formats.some((format) => format.kind !== "audio");
@@ -397,6 +451,16 @@
     YTDL.updateButtonBusy();
     if (response.ok && response.data && Array.isArray(response.data.formats)) {
       const hadPreview = Boolean(state.formats && state.formats._isPreview);
+      if (hadPreview) {
+        for (const list of [response.data.subtitles, response.data.automatic_captions]) {
+          if (!Array.isArray(list)) continue;
+          for (const item of list) {
+            if (item && item.code && !item.baseUrl && subtitleUrlMap.has(item.code)) {
+              item.baseUrl = subtitleUrlMap.get(item.code);
+            }
+          }
+        }
+      }
       state.formats = response.data;
       if (!hadPreview) {
         const hasVideo = response.data.formats.some((format) => format.kind !== "audio");
@@ -636,7 +700,12 @@
         subOptions.find((o) => o.key === state.selectedSubKey) ||
         YTDL.pickDefaultSubtitleOption(subOptions);
       if (!chosen) return;
-      startAssetDownload({ assetType: "subtitles", lang: chosen.code, auto: chosen.auto });
+      startAssetDownload({
+        assetType: "subtitles",
+        lang: chosen.code,
+        auto: chosen.auto,
+        baseUrl: chosen.baseUrl || subtitleUrlMap.get(chosen.code) || ""
+      });
     });
 
     subControls.appendChild(dlBtn);
@@ -1126,8 +1195,40 @@
     }
   }
 
-  async function startAssetDownload({ assetType, lang = "", auto = false }) {
+  async function startAssetDownload({ assetType, lang = "", auto = false, baseUrl = "" }) {
     const label = assetType === "thumbnail" ? "Thumbnail (.jpg)" : `Subtitles (${lang}.srt)`;
+    if (assetType === "subtitles" && baseUrl) {
+      try {
+        const srt = await tryFetchSrtInBrowser(baseUrl);
+        if (srt) {
+          const title = (state.formats && state.formats.title) || "youtube-subtitles";
+          const filename = `${title.slice(0, 120)} [${state.videoId || "video"}].${lang}.srt`;
+          const res = await YTDL.send({
+            type: "YTDL_SAVE_TEXT_ASSET",
+            filename,
+            content: srt
+          });
+          if (res && res.ok) {
+            state.job = {
+              active: false,
+              id: null,
+              downloadId: res.data && typeof res.data.downloadId === "number" ? res.data.downloadId : null,
+              label,
+              isClip: false,
+              percent: 100,
+              state: "saved",
+              speed: "",
+              eta: "",
+              stageLabel: "",
+              filename: (res.data && res.data.filename) || filename,
+              filePath: (res.data && res.data.filePath) || ""
+            };
+            markSaved();
+            return;
+          }
+        }
+      } catch {}
+    }
     return launchDownloadJob(label, false, {
       type: "YTDL_DOWNLOAD_ASSET",
       url: YTDL.videoUrlFor(state.videoId),
