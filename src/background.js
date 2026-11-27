@@ -374,6 +374,9 @@ async function handleExtensionMessage(msg, sender, contentPort = null) {
           kind: msg.kind,
           ext: msg.ext,
           title: msg.title,
+          premiereReady: Boolean(msg.premiereReady),
+          ...(typeof msg.vcodec === "string" ? { vcodec: msg.vcodec } : {}),
+          ...(typeof msg.acodec === "string" ? { acodec: msg.acodec } : {}),
           ...(msg.clip ? { clip: msg.clip } : {}),
           ...(typeof msg.duration === "number" ? { duration: msg.duration } : {})
         },

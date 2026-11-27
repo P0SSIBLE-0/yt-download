@@ -166,6 +166,9 @@ const server = http.createServer(async (req, res) => {
         ext: body.ext,
         clip: body.clip,
         duration: body.duration,
+        premiereReady: Boolean(body.premiereReady),
+        vcodec: body.vcodec,
+        acodec: body.acodec,
         saveToDownloads: false
       });
       sendJson(req, res, 200, { jobId });

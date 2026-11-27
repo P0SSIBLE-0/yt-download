@@ -11,7 +11,10 @@ const {
   normalizeClip,
   buildDownloadArgs,
   clipDurationSeconds,
-  parseProgressUpdate
+  parseProgressUpdate,
+  isH264Codec,
+  isNonH264Codec,
+  isAacCodec
 } = require("./downloader");
 
 const BAT_PATH = path.join(__dirname, "run-host.bat");
@@ -275,6 +278,74 @@ async function runSmokeTest() {
       inPostprocessing: true
     });
     console.log("[PASS] ffmpeg clip progress & merge stage parsing");
+
+    // 8. Verify Premiere-Ready codec helpers, argument construction, and transcode progress
+    assert.strictEqual(isH264Codec("avc1.640028"), true);
+    assert.strictEqual(isH264Codec("vp9"), false);
+    assert.strictEqual(isNonH264Codec("vp09.00.51.08"), true);
+    assert.strictEqual(isNonH264Codec("av01.0.08M.08"), true);
+    assert.strictEqual(isNonH264Codec("none"), false);
+    assert.strictEqual(isAacCodec("mp4a.40.2"), true);
+    assert.strictEqual(isAacCodec("opus"), false);
+
+    const premiereAutoArgs = buildDownloadArgs({
+      target: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      formatId: "",
+      kind: "video",
+      ext: "mp4",
+      dir: os.tmpdir(),
+      premiereReady: true
+    });
+    assert(premiereAutoArgs.includes("-S"));
+    assert(premiereAutoArgs.includes("vcodec:h264,acodec:m4a"));
+    assert.strictEqual(
+      premiereAutoArgs[premiereAutoArgs.indexOf("--merge-output-format") + 1],
+      "mp4"
+    );
+    assert(!premiereAutoArgs.includes("-f"));
+
+    const premiereH264Args = buildDownloadArgs({
+      target: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      formatId: "137",
+      kind: "video",
+      ext: "mp4",
+      dir: os.tmpdir(),
+      premiereReady: true,
+      vcodec: "avc1.640028"
+    });
+    assert(premiereH264Args.includes("-S"));
+    assert(premiereH264Args.includes("vcodec:h264,acodec:m4a"));
+    assert.strictEqual(
+      premiereH264Args[premiereH264Args.indexOf("-f") + 1],
+      "137+bestaudio[ext=m4a]/137+bestaudio/best"
+    );
+
+    const premiereVp9Args = buildDownloadArgs({
+      target: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      formatId: "271",
+      kind: "video",
+      ext: "webm",
+      dir: os.tmpdir(),
+      premiereReady: true,
+      vcodec: "vp9",
+      rawIntermediate: true
+    });
+    assert(!premiereVp9Args.includes("-S"));
+    assert.strictEqual(
+      premiereVp9Args[premiereVp9Args.indexOf("--merge-output-format") + 1],
+      "mkv"
+    );
+    assert(premiereVp9Args[premiereVp9Args.indexOf("-o") + 1].includes(".raw.%(ext)s"));
+
+    const transcodeUpdate = parseProgressUpdate(
+      "frame=  150 fps= 30 q=19.0 size=    1024kB time=00:00:05.00 bitrate=1677.7kbits/s speed=2.00x",
+      { clipDurationSec: 20, stateOverride: "transcoding" }
+    );
+    assert.strictEqual(transcodeUpdate.kind, "progress");
+    assert.strictEqual(transcodeUpdate.state, "transcoding");
+    assert.strictEqual(Math.round(transcodeUpdate.percent), 25);
+    assert.strictEqual(transcodeUpdate.eta, "00:08");
+    console.log("[PASS] Premiere-Ready codec helpers, args, and transcode progress");
 
     console.log("\nAll Native Messaging host smoke tests passed.");
   } catch (err) {

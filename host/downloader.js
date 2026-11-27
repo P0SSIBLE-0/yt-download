@@ -211,6 +211,64 @@ function normalizeFormats(info) {
   return normalized;
 }
 
+function isH264Codec(codec) {
+  return /^(?:avc1|avc|h264)\b/i.test(String(codec || "").trim());
+}
+
+function isNonH264Codec(codec) {
+  const text = String(codec || "").trim();
+  return Boolean(text && text.toLowerCase() !== "none" && !isH264Codec(text));
+}
+
+function isAacCodec(codec) {
+  return /^(?:mp4a|aac)\b/i.test(String(codec || "").trim());
+}
+
+function resolveFfprobePath(ffmpegPath) {
+  if (process.env.FFPROBE) return process.env.FFPROBE;
+  const text = String(ffmpegPath || "").trim();
+  if (text && (text.includes(path.sep) || text.includes("/"))) {
+    const exeName = process.platform === "win32" ? "ffprobe.exe" : "ffprobe";
+    const candidate = path.join(path.dirname(text), exeName);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return "ffprobe";
+}
+
+async function probeMedia(ffprobePath, filePath) {
+  const res = await runCommand(
+    ffprobePath,
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "format=duration:stream=codec_type,codec_name,pix_fmt",
+      "-of",
+      "json",
+      filePath
+    ],
+    20000
+  );
+  if (res.code !== 0 || !res.stdout) return null;
+  try {
+    const parsed = JSON.parse(res.stdout);
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const video = streams.find((s) => s && s.codec_type === "video") || null;
+    const audio = streams.find((s) => s && s.codec_type === "audio") || null;
+    const rawDuration = parsed.format && Number(parsed.format.duration);
+    return {
+      videoCodec: video && video.codec_name ? String(video.codec_name).toLowerCase() : "",
+      audioCodec: audio && audio.codec_name ? String(audio.codec_name).toLowerCase() : "",
+      pixFmt: video && video.pix_fmt ? String(video.pix_fmt).toLowerCase() : "",
+      hasVideo: Boolean(video),
+      hasAudio: Boolean(audio),
+      duration: Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null
+    };
+  } catch {
+    return null;
+  }
+}
+
 function selectorFor(formatId, kind, ext) {
   if (kind !== "video") return formatId;
   if (ext === "mp4") return `${formatId}+bestaudio[ext=m4a]/${formatId}+bestaudio/best`;
@@ -298,12 +356,36 @@ function normalizeClip(clip) {
   };
 }
 
-function buildDownloadArgs({ target, formatId, kind, ext, dir, clip, fallbackMkv = false }) {
+function buildDownloadArgs({
+  target,
+  formatId,
+  kind,
+  ext,
+  dir,
+  clip,
+  fallbackMkv = false,
+  premiereReady = false,
+  vcodec = "",
+  rawIntermediate = false
+}) {
   const startTag = clip ? clip.start.replace(/:/g, "-") : "";
   const endTag = clip ? clip.end.replace(/:/g, "-") : "";
   const outputTemplate = clip
-    ? path.join(dir, `%(title).115s [%(id)s] [${startTag}_${endTag}].%(ext)s`)
-    : path.join(dir, "%(title).140s [%(id)s].%(ext)s");
+    ? path.join(
+        dir,
+        `%(title).${rawIntermediate ? 110 : 115}s [%(id)s] [${startTag}_${endTag}]${rawIntermediate ? ".raw" : ""}.%(ext)s`
+      )
+    : path.join(
+        dir,
+        rawIntermediate ? "%(title).135s [%(id)s].raw.%(ext)s" : "%(title).140s [%(id)s].%(ext)s"
+      );
+
+  const premiereVideo = Boolean(premiereReady && kind !== "audio");
+  const mergeOutput = premiereVideo
+    ? fallbackMkv || rawIntermediate
+      ? "mkv"
+      : "mp4"
+    : mergeFormatFor(ext, fallbackMkv);
 
   const args = [
     "--no-playlist",
@@ -315,12 +397,25 @@ function buildDownloadArgs({ target, formatId, kind, ext, dir, clip, fallbackMkv
     "--retries",
     "3",
     "--merge-output-format",
-    mergeFormatFor(ext, fallbackMkv),
+    mergeOutput,
     "--progress-template",
-    "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
-    "-f",
-    selectorFor(formatId, kind, ext)
+    "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
   ];
+
+  if (premiereVideo) {
+    const cleanId = String(formatId || "").trim();
+    const hasExplicitFormat = Boolean(cleanId && !/^(auto|best)$/i.test(cleanId));
+    const forcedNonH264 = hasExplicitFormat && isNonH264Codec(vcodec);
+    if (!hasExplicitFormat) {
+      args.push("-S", "vcodec:h264,acodec:m4a");
+    } else if (!forcedNonH264) {
+      args.push("-S", "vcodec:h264,acodec:m4a", "-f", selectorFor(cleanId, kind, "mp4"));
+    } else {
+      args.push("-f", selectorFor(cleanId, kind, ext));
+    }
+  } else {
+    args.push("-f", selectorFor(formatId, kind, ext));
+  }
 
   if (clip) {
     args.push("--download-sections", `*${clip.start}-${clip.end}`);
@@ -358,7 +453,10 @@ function clipDurationSeconds(clip, videoDuration) {
   return null;
 }
 
-function parseProgressUpdate(rawLine, { clipDurationSec = null, isClip = false, inPostprocessing = false } = {}) {
+function parseProgressUpdate(
+  rawLine,
+  { clipDurationSec = null, isClip = false, inPostprocessing = false, stateOverride = null } = {}
+) {
   const text = String(rawLine || "").replace(/\x1b\[[0-9;]*m/g, "").trim();
   if (!text) return null;
 
@@ -411,8 +509,9 @@ function parseProgressUpdate(rawLine, { clipDurationSec = null, isClip = false, 
     const sizeMatch = text.match(/\bsize=\s*([^\s]+)/i);
 
     const rate = speedMatch ? parseFloat(speedMatch[1]) : 0;
+    const trackTimeProgress = Boolean(stateOverride || !inPostprocessing);
     let percent = null;
-    if (!inPostprocessing && clipDurationSec && clipDurationSec > 0 && Number.isFinite(elapsed)) {
+    if (trackTimeProgress && clipDurationSec && clipDurationSec > 0 && Number.isFinite(elapsed)) {
       percent = Math.max(0, Math.min(99, (elapsed / clipDurationSec) * 100));
     }
 
@@ -428,7 +527,7 @@ function parseProgressUpdate(rawLine, { clipDurationSec = null, isClip = false, 
 
     let eta = "";
     if (
-      !inPostprocessing &&
+      trackTimeProgress &&
       clipDurationSec &&
       clipDurationSec > 0 &&
       Number.isFinite(rate) &&
@@ -439,7 +538,7 @@ function parseProgressUpdate(rawLine, { clipDurationSec = null, isClip = false, 
 
     return {
       kind: "progress",
-      state: inPostprocessing ? "processing" : isClip ? "clipping" : "downloading",
+      state: stateOverride || (inPostprocessing ? "processing" : isClip ? "clipping" : "downloading"),
       percent,
       speed: speedParts.join(" · "),
       eta
@@ -486,6 +585,7 @@ class Downloader extends EventEmitter {
     super();
     this.ytdlp = options.ytdlp || process.env.YTDLP || "yt-dlp";
     this.ffmpeg = options.ffmpeg || process.env.FFMPEG || "ffmpeg";
+    this.ffprobe = options.ffprobe || resolveFfprobePath(this.ffmpeg);
     this.maxActiveJobs = options.maxActiveJobs || MAX_ACTIVE_JOBS;
     this.customDownloadsDir = options.downloadsDir || null;
     this.jobs = new Map();
@@ -648,7 +748,8 @@ class Downloader extends EventEmitter {
         job.state === "starting" ||
         job.state === "clipping" ||
         job.state === "downloading" ||
-        job.state === "processing"
+        job.state === "processing" ||
+        job.state === "transcoding"
       ) {
         count += 1;
       }
@@ -663,6 +764,7 @@ class Downloader extends EventEmitter {
       percent: Math.round(job.percent),
       speed: job.speed,
       eta: job.eta,
+      stageLabel: job.stageLabel || "",
       filename: job.filename,
       filePath: job.filePath,
       error: job.error
@@ -683,6 +785,273 @@ class Downloader extends EventEmitter {
     return this.jobStatus(job);
   }
 
+  runFfmpegAttempt({ job, args, durationSec, stageLabel, emitProgress }) {
+    return new Promise((resolve) => {
+      job.state = "transcoding";
+      job.stageLabel = stageLabel;
+      job.percent = 0;
+      job.speed = "";
+      job.eta = "";
+      emitProgress(true);
+
+      let child;
+      try {
+        child = spawn(this.ffmpeg, args, { windowsHide: true });
+      } catch (err) {
+        resolve({ code: -1, stderrTail: String((err && err.message) || err) });
+        return;
+      }
+
+      job.child = child;
+      let stderrBuffer = "";
+      let stderrTail = "";
+      let finished = false;
+
+      const handleLine = (rawLine) => {
+        if (job.state === "cancelled") return;
+        const update = parseProgressUpdate(rawLine, {
+          clipDurationSec: durationSec,
+          stateOverride: "transcoding"
+        });
+        if (!update || update.kind !== "progress") return;
+        if (update.percent !== null) job.percent = update.percent;
+        job.speed = update.speed;
+        job.eta = update.eta;
+        job.state = "transcoding";
+        emitProgress(false);
+      };
+
+      child.stderr.on("data", (data) => {
+        const text = data.toString("utf8");
+        stderrTail += text;
+        if (stderrTail.length > 256 * 1024) stderrTail = stderrTail.slice(-128 * 1024);
+        stderrBuffer += text;
+        const lines = stderrBuffer.split(/\r?\n|\r/);
+        stderrBuffer = lines.pop() || "";
+        for (const rawLine of lines) handleLine(rawLine);
+      });
+
+      child.on("error", (err) => {
+        if (finished) return;
+        finished = true;
+        resolve({ code: -1, stderrTail: String((err && err.message) || err) });
+      });
+
+      child.on("close", (code) => {
+        if (finished) return;
+        finished = true;
+        if (stderrBuffer) handleLine(stderrBuffer);
+        resolve({ code: typeof code === "number" ? code : -1, stderrTail });
+      });
+    });
+  }
+
+  async preparePremiereOutput({
+    output,
+    job,
+    dir,
+    tools,
+    resolvedVcodec,
+    resolvedAcodec,
+    cleanKind,
+    fallbackDurationSec,
+    emitProgress
+  }) {
+    const probe = await probeMedia(this.ffprobe, output.full);
+    if (job.state === "cancelled") {
+      await fs.promises.unlink(output.full).catch(() => {});
+      this.cleanupJobDir(job);
+      return null;
+    }
+
+    const probedVideo = probe ? probe.videoCodec : "";
+    const probedAudio = probe ? probe.audioCodec : "";
+    const hasAudio = probe
+      ? probe.hasAudio
+      : cleanKind === "video" ||
+        (cleanKind === "av" && Boolean(resolvedAcodec) && resolvedAcodec !== "none");
+    const mediaDuration =
+      probe && probe.duration && probe.duration > 0 ? probe.duration : fallbackDurationSec;
+    const isMp4Ext = path.extname(output.name).toLowerCase() === ".mp4";
+
+    let mode = "none";
+    if (probedVideo) {
+      if (isH264Codec(probedVideo)) {
+        if ((!hasAudio || isAacCodec(probedAudio)) && isMp4Ext) {
+          mode = "none";
+        } else if (!hasAudio || isAacCodec(probedAudio)) {
+          mode = "remux";
+        } else {
+          mode = "audio_only";
+        }
+      } else {
+        mode = "full_transcode";
+      }
+    } else if (isNonH264Codec(resolvedVcodec)) {
+      mode = "full_transcode";
+    } else if (
+      isH264Codec(resolvedVcodec) &&
+      resolvedAcodec &&
+      resolvedAcodec !== "none" &&
+      !isAacCodec(resolvedAcodec)
+    ) {
+      mode = "audio_only";
+    } else if (!isMp4Ext) {
+      mode = "remux";
+    }
+
+    if (mode === "none") {
+      return output;
+    }
+
+    if (!tools.ffmpeg) {
+      throw new Error("ffmpeg is required for Premiere-Ready transcoding");
+    }
+
+    const cleanBase = output.name.replace(/\.raw(?=\.[^.]+$)/i, "").replace(/\.[^.]+$/, "");
+    const finalPath = path.join(dir, `${cleanBase}.mp4`);
+    let tempPath = output.full;
+
+    if (path.resolve(tempPath) === path.resolve(finalPath)) {
+      const extName = path.extname(output.name) || ".mp4";
+      tempPath = path.join(dir, `${cleanBase}.raw${extName}`);
+      await fs.promises.rename(output.full, tempPath);
+    }
+
+    const cleanupTemp = async () => {
+      await fs.promises.unlink(tempPath).catch(() => {});
+    };
+
+    try {
+      let result;
+      if (mode === "remux") {
+        result = await this.runFfmpegAttempt({
+          job,
+          args: ["-y", "-i", tempPath, "-c", "copy", "-movflags", "+faststart", finalPath],
+          durationSec: mediaDuration,
+          stageLabel: "Remuxing to MP4...",
+          emitProgress
+        });
+      } else if (mode === "audio_only") {
+        result = await this.runFfmpegAttempt({
+          job,
+          args: [
+            "-y",
+            "-i",
+            tempPath,
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            finalPath
+          ],
+          durationSec: mediaDuration,
+          stageLabel: "Converting audio to AAC...",
+          emitProgress
+        });
+      } else {
+        result = await this.runFfmpegAttempt({
+          job,
+          args: [
+            "-y",
+            "-i",
+            tempPath,
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p5",
+            "-cq",
+            "19",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            finalPath
+          ],
+          durationSec: mediaDuration,
+          stageLabel: "Transcoding to H.264 (NVENC)...",
+          emitProgress
+        });
+
+        if (job.state === "cancelled") {
+          await cleanupTemp();
+          await fs.promises.unlink(finalPath).catch(() => {});
+          this.cleanupJobDir(job);
+          return null;
+        }
+
+        if (result.code !== 0) {
+          await fs.promises.unlink(finalPath).catch(() => {});
+          result = await this.runFfmpegAttempt({
+            job,
+            args: [
+              "-y",
+              "-i",
+              tempPath,
+              "-c:v",
+              "libx264",
+              "-preset",
+              "fast",
+              "-crf",
+              "18",
+              "-pix_fmt",
+              "yuv420p",
+              "-c:a",
+              "aac",
+              "-b:a",
+              "192k",
+              "-movflags",
+              "+faststart",
+              finalPath
+            ],
+            durationSec: mediaDuration,
+            stageLabel: "Transcoding to H.264 (CPU)...",
+            emitProgress
+          });
+        }
+      }
+
+      if (job.state === "cancelled") {
+        await cleanupTemp();
+        await fs.promises.unlink(finalPath).catch(() => {});
+        this.cleanupJobDir(job);
+        return null;
+      }
+
+      if (result.code !== 0) {
+        await cleanupTemp();
+        await fs.promises.unlink(finalPath).catch(() => {});
+        const err = new Error(cleanError(result.stderrTail) || "FFmpeg transcoding failed");
+        err.stderr = result.stderrTail;
+        throw err;
+      }
+
+      const finalStat = await fs.promises.stat(finalPath);
+      if (!finalStat || finalStat.size <= 0) {
+        await cleanupTemp();
+        throw new Error("Transcoding finished but output MP4 is empty");
+      }
+
+      await cleanupTemp();
+      return {
+        name: path.basename(finalPath),
+        full: finalPath,
+        size: finalStat.size
+      };
+    } catch (err) {
+      await cleanupTemp();
+      throw err;
+    }
+  }
+
   async startDownload({
     url: rawUrl,
     formatId,
@@ -690,6 +1059,9 @@ class Downloader extends EventEmitter {
     ext,
     clip,
     duration,
+    premiereReady = false,
+    vcodec = "",
+    acodec = "",
     requestId,
     saveToDownloads = true
   }) {
@@ -698,7 +1070,17 @@ class Downloader extends EventEmitter {
     const cleanKind = ["video", "audio", "av"].includes(kind) ? kind : "video";
     const cleanExt = String(ext || "").trim().toLowerCase();
     const cleanClip = normalizeClip(clip);
-    const cachedDuration = this.formatsCache.get(target)?.data?.duration;
+    const isPremiereVideo = Boolean(premiereReady && cleanKind !== "audio");
+
+    const cachedFormatsEntry = this.formatsCache.get(target)?.data;
+    const matchedFormat =
+      cleanFormatId && cachedFormatsEntry && Array.isArray(cachedFormatsEntry.formats)
+        ? cachedFormatsEntry.formats.find((f) => f && f.id === cleanFormatId)
+        : null;
+    const resolvedVcodec = String(vcodec || (matchedFormat && matchedFormat.vcodec) || "").trim();
+    const resolvedAcodec = String(acodec || (matchedFormat && matchedFormat.acodec) || "").trim();
+
+    const cachedDuration = cachedFormatsEntry && cachedFormatsEntry.duration;
     const knownDuration =
       Number.isFinite(Number(duration)) && Number(duration) > 0
         ? Number(duration)
@@ -706,8 +1088,9 @@ class Downloader extends EventEmitter {
           ? Number(cachedDuration)
           : null;
     const clipDurationSec = clipDurationSeconds(cleanClip, knownDuration);
+    const fallbackDurationSec = clipDurationSec || knownDuration || null;
 
-    if (!target || !cleanFormatId) {
+    if (!target || (!cleanFormatId && !isPremiereVideo)) {
       const err = new Error("url and formatId are required");
       err.statusCode = 400;
       throw err;
@@ -721,6 +1104,11 @@ class Downloader extends EventEmitter {
     }
     if (cleanClip && !tools.ffmpeg) {
       const err = new Error("ffmpeg is required for clip/trim downloads");
+      err.statusCode = 503;
+      throw err;
+    }
+    if (isPremiereVideo && isNonH264Codec(resolvedVcodec) && !tools.ffmpeg) {
+      const err = new Error("ffmpeg is required for Premiere-Ready transcoding");
       err.statusCode = 503;
       throw err;
     }
@@ -744,6 +1132,7 @@ class Downloader extends EventEmitter {
       percent: 0,
       speed: "",
       eta: "",
+      stageLabel: "",
       filename: "",
       file: "",
       filePath: "",
@@ -772,9 +1161,18 @@ class Downloader extends EventEmitter {
         state: job.state,
         percent: Math.round(job.percent),
         speed: job.speed,
-        eta: job.eta
+        eta: job.eta,
+        stageLabel: job.stageLabel || ""
       });
     };
+
+    const rawIntermediate =
+      isPremiereVideo &&
+      (isNonH264Codec(resolvedVcodec) ||
+        (isH264Codec(resolvedVcodec) &&
+          Boolean(resolvedAcodec) &&
+          resolvedAcodec !== "none" &&
+          !isAacCodec(resolvedAcodec)));
 
     const runAttempt = (fallbackMkv) => {
       const args = buildDownloadArgs({
@@ -784,7 +1182,10 @@ class Downloader extends EventEmitter {
         ext: cleanExt,
         dir,
         clip: cleanClip,
-        fallbackMkv
+        fallbackMkv,
+        premiereReady: isPremiereVideo,
+        vcodec: resolvedVcodec,
+        rawIntermediate
       });
 
       const child = spawn(this.ytdlp, args, { windowsHide: true });
@@ -915,7 +1316,22 @@ class Downloader extends EventEmitter {
             return;
           }
 
-          const output = files[0];
+          let output = files[0];
+          if (isPremiereVideo) {
+            output = await this.preparePremiereOutput({
+              output,
+              job,
+              dir,
+              tools,
+              resolvedVcodec,
+              resolvedAcodec,
+              cleanKind,
+              fallbackDurationSec,
+              emitProgress
+            });
+            if (!output) return;
+          }
+
           if (job.saveToDownloads) {
             const downloadsDir = await this.getDownloadsDir(true);
             const destPath = uniqueTargetPath(downloadsDir, output.name);
@@ -933,6 +1349,7 @@ class Downloader extends EventEmitter {
           job.percent = 100;
           job.speed = "";
           job.eta = "";
+          job.stageLabel = "";
           job.state = "done";
 
           this.emit("done", {
@@ -944,6 +1361,10 @@ class Downloader extends EventEmitter {
             filePath: job.filePath
           });
         } catch (err) {
+          if (job.state === "cancelled") {
+            this.cleanupJobDir(job);
+            return;
+          }
           job.state = "error";
           job.error = String(err.message || err);
           this.cleanupJobDir(job);
@@ -952,7 +1373,7 @@ class Downloader extends EventEmitter {
             jobId: job.id,
             state: "error",
             error: job.error,
-            stderr: stderrTail
+            stderr: err.stderr || stderrTail
           });
         }
       });
@@ -1192,7 +1613,8 @@ class Downloader extends EventEmitter {
         job.state === "starting" ||
         job.state === "clipping" ||
         job.state === "downloading" ||
-        job.state === "processing";
+        job.state === "processing" ||
+        job.state === "transcoding";
       if (active && job.child) {
         killProcessTree(job.child, true);
       }
@@ -1212,5 +1634,9 @@ module.exports = {
   clipDurationSeconds,
   parseProgressUpdate,
   cleanError,
+  isH264Codec,
+  isNonH264Codec,
+  isAacCodec,
+  probeMedia,
   MAX_ACTIVE_JOBS
 };

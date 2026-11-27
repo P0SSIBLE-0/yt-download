@@ -15,12 +15,18 @@
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46A5.5 5.5 0 0 1 17.5 10H19a3.5 3.5 0 0 1 1.96 6.39l1.42 1.42A5.49 5.49 0 0 0 19.35 10zM3.27 2.5 2 3.77l2.1 2.1A5.5 5.5 0 0 0 6.5 17H17l1.73 1.73 1.27-1.27L3.27 2.5zM6.5 15a3.5 3.5 0 0 1-.35-6.98l6.4 6.4V15H6.5z"/></svg>';
   const FAVICON_URL = chrome.runtime.getURL("icons/favicon.svg");
 
+  const PREMIERE_STORAGE_KEY = "ytdlPremiereReady";
+
   const state = {
     videoId: null,
     panel: null,
     open: false,
     formats: null,
     activeTab: "video",
+    selectedFormatId: null,
+    manualSelection: false,
+    premiereReady: false,
+    premiereLoaded: false,
     loading: false,
     error: null,
     errorCode: null,
@@ -39,7 +45,62 @@
   let warmTimer = null;
   let clipDragState = null;
   let lastClipDragAt = 0;
+  let premiereLoadPromise = null;
   const pendingResponses = new Map();
+
+  function loadPremiereSetting() {
+    if (state.premiereLoaded) return Promise.resolve(state.premiereReady);
+    if (premiereLoadPromise) return premiereLoadPromise;
+    premiereLoadPromise = new Promise((resolve) => {
+      try {
+        if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+          chrome.storage.local.get({ [PREMIERE_STORAGE_KEY]: false }, (items) => {
+            if (chrome.runtime && chrome.runtime.lastError) {
+              state.premiereLoaded = true;
+              resolve(state.premiereReady);
+              return;
+            }
+            state.premiereReady = Boolean(items && items[PREMIERE_STORAGE_KEY]);
+            state.premiereLoaded = true;
+            resolve(state.premiereReady);
+          });
+          return;
+        }
+      } catch {}
+      state.premiereLoaded = true;
+      resolve(state.premiereReady);
+    });
+    return premiereLoadPromise;
+  }
+
+  function savePremiereSetting(enabled) {
+    state.premiereReady = Boolean(enabled);
+    state.premiereLoaded = true;
+    try {
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+        chrome.storage.local.set({ [PREMIERE_STORAGE_KEY]: state.premiereReady });
+      }
+    } catch {}
+  }
+
+  try {
+    if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName !== "local" || !changes[PREMIERE_STORAGE_KEY]) return;
+        const nextVal = Boolean(changes[PREMIERE_STORAGE_KEY].newValue);
+        if (nextVal === state.premiereReady) return;
+        state.premiereReady = nextVal;
+        state.premiereLoaded = true;
+        if (state.premiereReady && state.activeTab === "video" && !state.manualSelection) {
+          state.selectedFormatId = null;
+        }
+        if (state.open) {
+          syncPremiereUI();
+          syncSelectionUI();
+        }
+      });
+    }
+  } catch {}
 
   const FORMATS_TTL = 5 * 60 * 1000;
   const formatsCache = new Map();
@@ -113,6 +174,7 @@
         job.state = data.state || "downloading";
         job.speed = data.speed || "";
         job.eta = data.eta || "";
+        job.stageLabel = data.stageLabel || "";
         renderFooter();
         break;
       }
@@ -450,6 +512,71 @@
     return kbps ? `${kbps}k` : format.formatNote || "Audio";
   }
 
+  function effectiveHeight(format) {
+    const w = Number(format && format.width) || 0;
+    const h = Number(format && format.height) || 0;
+    return w && h ? Math.min(w, h) : h;
+  }
+
+  function isH264Format(format) {
+    if (!format || format.kind === "audio") return false;
+    return /^(?:avc1|avc|h264)\b/i.test(String(format.vcodec || "").trim());
+  }
+
+  function needsPremiereTranscode(format) {
+    if (!state.premiereReady || !format || format.kind === "audio") return false;
+    return !isH264Format(format) || effectiveHeight(format) > 1080;
+  }
+
+  function isFormatBlocked(format, clipValidation) {
+    if (!format) return true;
+    const isAudio = format.kind === "audio";
+    const missingFfmpegMerge =
+      !isAudio && format.kind === "video" && state.formats && state.formats.ffmpeg === false;
+    const missingFfmpegTranscode =
+      !isAudio &&
+      needsPremiereTranscode(format) &&
+      state.formats &&
+      state.formats.ffmpeg === false;
+    const clipBlocked = Boolean(state.clip.enabled && clipValidation && !clipValidation.valid);
+    return Boolean(missingFfmpegMerge || missingFfmpegTranscode || clipBlocked);
+  }
+
+  function pickDefaultFormat(list) {
+    if (!Array.isArray(list) || !list.length) return null;
+    const ffmpegMissing = state.formats && state.formats.ffmpeg === false;
+    if (state.activeTab === "video" && state.premiereReady) {
+      const nativeH264 = list.find(
+        (f) =>
+          isH264Format(f) &&
+          effectiveHeight(f) <= 1080 &&
+          (!ffmpegMissing || f.kind === "av")
+      );
+      if (nativeH264) return nativeH264;
+    }
+    const usable = list.find(
+      (f) =>
+        !ffmpegMissing ||
+        f.kind === "audio" ||
+        (f.kind === "av" && !needsPremiereTranscode(f))
+    );
+    return usable || list[0];
+  }
+
+  function resolveSelectedFormat(list) {
+    if (!Array.isArray(list) || !list.length) {
+      state.selectedFormatId = null;
+      return null;
+    }
+    if (state.selectedFormatId) {
+      const existing = list.find((f) => f.id === state.selectedFormatId);
+      if (existing) return existing;
+    }
+    const picked = pickDefaultFormat(list);
+    state.selectedFormatId = picked ? picked.id : null;
+    return picked;
+  }
+
   function codecLabel(format) {
     const codec = format.kind === "audio" ? format.acodec : format.vcodec;
     const text = String(codec || "");
@@ -570,6 +697,16 @@
         <button class="ytdl-tab" type="button" role="tab" data-tab="video">Video<span class="ytdl-tab-count"></span></button>
         <button class="ytdl-tab" type="button" role="tab" data-tab="audio">Audio<span class="ytdl-tab-count"></span></button>
       </div>
+      <div class="ytdl-premiere" hidden>
+        <div class="ytdl-premiere-bar">
+          <label class="ytdl-premiere-toggle" title="Ensure video imports cleanly into Adobe Premiere Pro (H.264 MP4; auto-transcodes VP9/AV1)">
+            <input class="ytdl-premiere-enable" type="checkbox">
+            <span class="ytdl-clip-switch" aria-hidden="true"></span>
+            <span class="ytdl-premiere-title">Premiere-Ready (H.264)</span>
+          </label>
+          <span class="ytdl-premiere-tag">MP4</span>
+        </div>
+      </div>
       <div class="ytdl-clip" hidden>
         <div class="ytdl-clip-bar">
           <label class="ytdl-clip-toggle">
@@ -605,6 +742,16 @@
       </div>
       <div class="ytdl-banner" role="status" hidden></div>
       <div class="ytdl-body"></div>
+      <div class="ytdl-action-bar" hidden>
+        <span class="ytdl-selected-info"></span>
+        <div class="ytdl-action-right">
+          <span class="ytdl-transcode-badge" hidden>Will transcode to H.264</span>
+          <button class="ytdl-download-btn" type="button">
+            ${ICON_DOWNLOAD}
+            <span>Download</span>
+          </button>
+        </div>
+      </div>
       <div class="ytdl-foot" hidden>
         <div class="ytdl-progress-main">
           <div class="ytdl-progress-head">
@@ -627,9 +774,27 @@
 
     panel.querySelectorAll(".ytdl-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
+        if (state.activeTab === tab.dataset.tab) return;
         state.activeTab = tab.dataset.tab;
+        state.selectedFormatId = null;
+        state.manualSelection = false;
         render();
       });
+    });
+
+    const premiereEnable = panel.querySelector(".ytdl-premiere-enable");
+    premiereEnable.addEventListener("change", () => {
+      savePremiereSetting(premiereEnable.checked);
+      if (state.premiereReady && state.activeTab === "video" && !state.manualSelection) {
+        state.selectedFormatId = null;
+      }
+      syncPremiereUI();
+      syncSelectionUI(true);
+    });
+
+    panel.querySelector(".ytdl-download-btn").addEventListener("click", () => {
+      const selected = resolveSelectedFormat(sortedFormats());
+      if (selected) startDownload(selected);
     });
 
     const clipEnable = panel.querySelector(".ytdl-clip-enable");
@@ -676,7 +841,7 @@
     return panel;
   }
 
-  function togglePanel() {
+  async function togglePanel() {
     if (state.open) {
       closePanel();
       return;
@@ -685,9 +850,14 @@
     if (!panel) return;
     state.open = true;
     panel.hidden = false;
+    await loadPremiereSetting();
+    if (!state.open) return;
     if (!state.formats || state.videoId !== currentVideoId()) {
       loadFormats();
     } else {
+      if (!state.manualSelection) {
+        state.selectedFormatId = null;
+      }
       render();
     }
   }
@@ -703,6 +873,9 @@
     const token = ++state.loadToken;
     state.videoId = videoId;
 
+    await loadPremiereSetting();
+    if (token !== state.loadToken || state.videoId !== videoId) return;
+
     const cached = cachedFormats(videoId);
     if (cached) {
       state.loading = false;
@@ -711,6 +884,8 @@
       state.formats = cached;
       const hasVideo = cached.formats.some((format) => format.kind !== "audio");
       state.activeTab = hasVideo ? "video" : "audio";
+      state.selectedFormatId = null;
+      state.manualSelection = false;
       updateButtonBusy();
       render();
       return;
@@ -720,6 +895,8 @@
     state.error = null;
     state.errorCode = null;
     state.formats = null;
+    state.selectedFormatId = null;
+    state.manualSelection = false;
     updateButtonBusy();
     render();
 
@@ -733,6 +910,8 @@
       state.formats = response.data;
       const hasVideo = response.data.formats.some((format) => format.kind !== "audio");
       state.activeTab = hasVideo ? "video" : "audio";
+      state.selectedFormatId = null;
+      state.manualSelection = false;
     } else {
       state.error = errorText(response.error);
       state.errorCode = response.code || null;
@@ -824,7 +1003,96 @@
     }
 
     renderFooter();
+    syncPremiereUI();
     syncClipUI();
+    syncSelectionUI(true);
+  }
+
+  function syncPremiereUI() {
+    const panel = state.panel || document.querySelector(".ytdl-panel");
+    if (!panel) return;
+    const wrap = panel.querySelector(".ytdl-premiere");
+    if (!wrap) return;
+
+    const showPremiere = Boolean(state.activeTab === "video" && !state.error);
+    wrap.hidden = !showPremiere;
+    if (!showPremiere) return;
+
+    const enableCb = wrap.querySelector(".ytdl-premiere-enable");
+    if (enableCb) enableCb.checked = Boolean(state.premiereReady);
+    wrap.classList.toggle("ytdl-premiere-active", Boolean(state.premiereReady));
+  }
+
+  function syncSelectionUI(scrollIntoView = false) {
+    const panel = state.panel || document.querySelector(".ytdl-panel");
+    if (!panel) return;
+    const actionBar = panel.querySelector(".ytdl-action-bar");
+    const selectedInfo = panel.querySelector(".ytdl-selected-info");
+    const transcodeBadge = panel.querySelector(".ytdl-transcode-badge");
+    const downloadBtn = panel.querySelector(".ytdl-download-btn");
+    const list = sortedFormats();
+    const canShowFormats = Boolean(state.formats && !state.loading && !state.error && list.length);
+    const selected = canShowFormats ? resolveSelectedFormat(list) : null;
+    const clipValidation = validateClipState();
+    const formatsById = new Map(list.map((f) => [f.id, f]));
+
+    let selectedRow = null;
+    panel.querySelectorAll(".ytdl-body .ytdl-row").forEach((row) => {
+      const format = formatsById.get(row.dataset.formatId);
+      const isSelected = Boolean(selected && format && format.id === selected.id);
+      row.classList.toggle("ytdl-row-selected", isSelected);
+      row.setAttribute("aria-pressed", isSelected ? "true" : "false");
+      if (isSelected) selectedRow = row;
+
+      const blocked = isFormatBlocked(format, clipValidation);
+      row.disabled = blocked;
+      if (format && format.kind === "video" && state.formats && state.formats.ffmpeg === false) {
+        row.title = "ffmpeg is required to merge this video with audio";
+      } else if (format && needsPremiereTranscode(format) && state.formats && state.formats.ffmpeg === false) {
+        row.title = "ffmpeg is required to transcode to H.264";
+      } else if (state.clip.enabled && !clipValidation.valid) {
+        row.title = clipValidation.error || "Fix clip timestamps to download";
+      } else {
+        row.title = row.dataset.baseTitle || "";
+      }
+    });
+
+    if (scrollIntoView && selectedRow) {
+      try {
+        selectedRow.scrollIntoView({ block: "nearest" });
+      } catch {}
+    }
+
+    if (!actionBar) return;
+    actionBar.hidden = !selected;
+    if (!selected) return;
+
+    if (selectedInfo) {
+      const spec =
+        selected.kind === "audio"
+          ? `${audioLabel(selected)} · ${codecLabel(selected)}`
+          : `${selected.height ? `${selected.height}p` : "Video"}${selected.fps && selected.fps > 30 ? ` ${selected.fps}fps` : ""} · ${codecLabel(selected)}`;
+      selectedInfo.textContent = spec;
+    }
+
+    const willTranscode = needsPremiereTranscode(selected);
+    if (transcodeBadge) {
+      transcodeBadge.hidden = !willTranscode;
+    }
+
+    if (downloadBtn) {
+      const blocked = isFormatBlocked(selected, clipValidation);
+      downloadBtn.disabled = blocked;
+      if (blocked && state.clip.enabled && !clipValidation.valid) {
+        downloadBtn.title = clipValidation.error || "Fix clip timestamps to download";
+      } else if (blocked && state.formats && state.formats.ffmpeg === false) {
+        downloadBtn.title = willTranscode
+          ? "ffmpeg is required to transcode to H.264"
+          : "ffmpeg is required to merge this video with audio";
+      } else {
+        downloadBtn.title = "";
+      }
+    }
   }
 
   function syncClipUI() {
@@ -885,6 +1153,7 @@
     });
 
     syncProgressClipBar();
+    syncSelectionUI(false);
   }
 
   function ensureProgressClipOverlay(progressBar) {
@@ -1116,6 +1385,7 @@
     const row = document.createElement("button");
     row.type = "button";
     row.className = "ytdl-row";
+    row.dataset.formatId = format.id;
     const baseTitle = format.formatNote || format.quality || "";
     row.dataset.baseTitle = baseTitle;
     row.title = baseTitle;
@@ -1171,13 +1441,19 @@
     meta.appendChild(sub);
 
     const action = document.createElement("span");
-    action.className = "ytdl-dl";
-    action.innerHTML = ICON_DOWNLOAD;
+    action.className = "ytdl-select-dot";
+    action.setAttribute("aria-hidden", "true");
+    action.innerHTML = ICON_CHECK;
 
     row.appendChild(quality);
     row.appendChild(meta);
     row.appendChild(action);
-    row.addEventListener("click", () => startDownload(format));
+    row.addEventListener("click", () => {
+      state.selectedFormatId = format.id;
+      state.manualSelection = true;
+      syncSelectionUI(false);
+    });
+    row.addEventListener("dblclick", () => startDownload(format));
     return row;
   }
 
@@ -1188,6 +1464,10 @@
     }
     if (format.kind === "video" && state.formats && state.formats.ffmpeg === false) {
       showToast("ffmpeg is required to merge video with audio", true);
+      return;
+    }
+    if (needsPremiereTranscode(format) && state.formats && state.formats.ffmpeg === false) {
+      showToast("ffmpeg is required to transcode to H.264", true);
       return;
     }
 
@@ -1213,6 +1493,7 @@
       state: "starting",
       speed: "",
       eta: "",
+      stageLabel: "",
       filename: "",
       filePath: ""
     };
@@ -1226,7 +1507,10 @@
       formatId: format.id,
       kind: format.kind,
       ext: format.ext,
-      title: (state.formats && state.formats.title) || ""
+      title: (state.formats && state.formats.title) || "",
+      premiereReady: Boolean(state.premiereReady),
+      vcodec: format.vcodec || "",
+      acodec: format.acodec || ""
     };
     if (clipValidation.active && clipValidation.clip) {
       payload.clip = clipValidation.clip;
@@ -1335,7 +1619,8 @@
       (job.state === "starting" ||
         job.state === "clipping" ||
         job.state === "downloading" ||
-        job.state === "processing");
+        job.state === "processing" ||
+        job.state === "transcoding");
     cancel.hidden = !cancellable;
     if (openFolder) {
       openFolder.hidden = job.state !== "saved";
@@ -1364,6 +1649,15 @@
         text = job.isClip ? "Merging & finalizing clip…" : "Merging audio and video…";
         indeterminate = true;
         break;
+      case "transcoding": {
+        const extras = [];
+        if (job.speed) extras.push(job.speed);
+        if (job.eta) extras.push(`ETA ${job.eta}`);
+        const stage = job.stageLabel || "Transcoding to H.264…";
+        text = `${stage}${extras.length ? " · " + extras.join(" · ") : ""}`;
+        indeterminate = percent <= 0 && !job.speed && !job.eta;
+        break;
+      }
       case "done":
       case "saving":
         text = "Saving via Chrome Downloads…";
@@ -1387,7 +1681,8 @@
     label.textContent = text;
     const showPct =
       job.state === "saved" ||
-      ((job.state === "downloading" || job.state === "clipping") && percent > 0);
+      ((job.state === "downloading" || job.state === "clipping" || job.state === "transcoding") &&
+        percent > 0);
     pct.textContent = showPct ? `${Math.round(percent)}%` : "";
     fill.style.width = `${percent}%`;
     fill.classList.toggle("ytdl-indeterminate", indeterminate);
@@ -1420,6 +1715,8 @@
     state.errorCode = null;
     state.loading = false;
     state.activeTab = "video";
+    state.selectedFormatId = null;
+    state.manualSelection = false;
     state.loadToken += 1;
     resetClipState();
     syncProgressClipBar();
@@ -1463,6 +1760,7 @@
     true
   );
 
+  loadPremiereSetting();
   setInterval(ensureButton, 1000);
   ensureButton();
   scheduleWarmFormats();

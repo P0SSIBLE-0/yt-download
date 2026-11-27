@@ -67,7 +67,8 @@ downloader.on("progress", (payload) => {
       state: payload.state,
       percent: payload.percent,
       speed: payload.speed,
-      eta: payload.eta
+      eta: payload.eta,
+      ...(payload.stageLabel ? { stageLabel: payload.stageLabel } : {})
     }
   });
 });
@@ -185,6 +186,9 @@ async function handleMessage(msg) {
           ext: msg.ext,
           clip: msg.clip,
           duration: msg.duration,
+          premiereReady: Boolean(msg.premiereReady),
+          vcodec: msg.vcodec,
+          acodec: msg.acodec,
           requestId,
           saveToDownloads: false
         });
