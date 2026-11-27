@@ -180,9 +180,26 @@
   };
 
   YTDL.getActiveReel = function getActiveReel() {
+    const active = document.querySelector("ytd-reel-video-renderer[is-active]");
+    if (active) return active;
+    const reels = document.querySelectorAll("ytd-reel-video-renderer");
+    for (const reel of reels) {
+      const rect = reel.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > 0 && rect.top < (window.innerHeight || 900)) {
+        return reel;
+      }
+    }
+    return reels[0] || null;
+  };
+
+  YTDL.getShortsActionsBar = function getShortsActionsBar() {
+    const activeReel = YTDL.getActiveReel();
+    const scope = activeReel || document;
     return (
-      document.querySelector("ytd-reel-video-renderer[is-active]") ||
-      document.querySelector("ytd-reel-video-renderer")
+      scope.querySelector("reel-action-bar-view-model") ||
+      scope.querySelector("#actions") ||
+      scope.querySelector("#button-bar") ||
+      null
     );
   };
 

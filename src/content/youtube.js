@@ -17,9 +17,7 @@
 
   function ensureShortsButton() {
     document.querySelectorAll(".ytdl-yt-clip-overlay").forEach((node) => node.remove());
-    const activeReel = YTDL.getActiveReel();
-    if (!activeReel) return;
-    const actionsBar = activeReel.querySelector("#actions");
+    const actionsBar = YTDL.getShortsActionsBar();
     if (!actionsBar) return;
 
     if (!actionsBar.querySelector(".ytdl-shorts-action")) {
@@ -231,7 +229,11 @@
                 node &&
                 node.nodeType === 1 &&
                 (node.tagName === "YTD-REEL-VIDEO-RENDERER" ||
-                  (node.querySelector && node.querySelector("ytd-reel-video-renderer[is-active], #actions")))
+                  node.tagName === "REEL-ACTION-BAR-VIEW-MODEL" ||
+                  (node.querySelector &&
+                    node.querySelector(
+                      "ytd-reel-video-renderer[is-active], reel-action-bar-view-model, #actions"
+                    )))
               ) {
                 scheduleShortsSync();
                 return;

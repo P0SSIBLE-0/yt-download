@@ -48,8 +48,7 @@
 
     if (YTDL.isShortsPage()) {
       panel.classList.add("ytdl-panel-shorts");
-      const activeReel = YTDL.getActiveReel();
-      const actionsBar = activeReel && activeReel.querySelector("#actions");
+      const actionsBar = YTDL.getShortsActionsBar();
       const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
       const vh = window.innerHeight || document.documentElement.clientHeight || 720;
 
