@@ -6,6 +6,20 @@
 <link rel="icon" type="image/svg+xml" href="../icons/favicon.svg">
 <title>YouTube Downloader — Setup guide</title>
 <style>
+  @font-face {
+    font-family: "Geist Sans";
+    src: url("../fonts/Geist-Variable.woff2") format("woff2");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Geist Mono";
+    src: url("../fonts/GeistMono-Variable.woff2") format("woff2");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+  }
   :root {
     color-scheme: dark;
   }
@@ -16,9 +30,8 @@
     margin: 0;
     padding: 40px 20px 64px;
     color: #ececec;
-    font-family: "SF Pro Text", "SF Pro Display", -apple-system, BlinkMacSystemFont,
-      "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", Inter, Roboto, system-ui,
-      sans-serif;
+    font-family: "Geist Sans", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Roboto, system-ui, sans-serif;
     font-size: 14px;
     line-height: 1.6;
     background: radial-gradient(1200px 500px at 50% -10%, #1d2733 0%, #0f0f0f 55%) #0f0f0f;
@@ -87,7 +100,7 @@
   code {
     padding: 2px 6px;
     color: #f0f0f0;
-    font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-family: "Geist Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
     font-size: 12.5px;
     background: rgba(255, 255, 255, 0.08);
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -98,7 +111,7 @@
     padding: 12px 14px;
     overflow-x: auto;
     color: #d8f0ff;
-    font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-family: "Geist Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
     font-size: 12.5px;
     background: #101418;
     border: 1px solid rgba(62, 166, 255, 0.2);

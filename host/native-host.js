@@ -172,6 +172,31 @@ async function handleMessage(msg) {
         return;
       }
 
+      case "getYtDlpVersion": {
+        const data = await downloader.getYtDlpVersion();
+        sendNativeMessage({
+          requestId,
+          type: "getYtDlpVersion",
+          ok: Boolean(data.ok),
+          data,
+          ...(data.ok ? {} : { error: data.message })
+        });
+        return;
+      }
+
+      case "updateYtDlp": {
+        const data = await downloader.updateYtDlp();
+        sendNativeMessage({
+          requestId,
+          type: "updateYtDlp",
+          ok: Boolean(data.ok),
+          message: data.message,
+          data,
+          ...(data.ok ? {} : { error: data.message })
+        });
+        return;
+      }
+
       case "formats": {
         const data = await downloader.fetchFormats(msg.url, { requestId });
         sendNativeMessage({ requestId, type: "formats", ok: true, data });
@@ -189,6 +214,24 @@ async function handleMessage(msg) {
           premiereReady: Boolean(msg.premiereReady),
           vcodec: msg.vcodec,
           acodec: msg.acodec,
+          requestId,
+          saveToDownloads: false
+        });
+        sendNativeMessage({
+          requestId,
+          type: "started",
+          ok: true,
+          data: { jobId }
+        });
+        return;
+      }
+
+      case "downloadAsset": {
+        const jobId = await downloader.startAssetDownload({
+          url: msg.url,
+          type: msg.type,
+          lang: msg.lang,
+          auto: Boolean(msg.auto),
           requestId,
           saveToDownloads: false
         });

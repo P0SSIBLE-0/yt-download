@@ -18,6 +18,33 @@
 
   const PREMIERE_STORAGE_KEY = "ytdlPremiereReady";
 
+  function ensureFonts() {
+    if (document.getElementById("ytdl-fonts-style")) return;
+    try {
+      if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.getURL) return;
+      const sansUrl = chrome.runtime.getURL("fonts/Geist-Variable.woff2");
+      const monoUrl = chrome.runtime.getURL("fonts/GeistMono-Variable.woff2");
+      const style = document.createElement("style");
+      style.id = "ytdl-fonts-style";
+      style.textContent = `
+@font-face {
+  font-family: "Geist Sans";
+  src: url("${sansUrl}") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("${monoUrl}") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}`;
+      (document.head || document.documentElement).appendChild(style);
+    } catch {}
+  }
+
   const state = {
     videoId: null,
     panel: null,
@@ -25,6 +52,7 @@
     formats: null,
     activeTab: "video",
     showAllFormats: false,
+    selectedSubKey: null,
     premiereReady: false,
     premiereLoaded: false,
     loading: false,
@@ -122,7 +150,7 @@
 
     const request = send({
       type: "YTDL_FORMATS",
-      url: `https://www.youtube.com/watch?v=${videoId}`
+      url: videoUrlFor(videoId)
     })
       .then((response) => {
         if (response.ok && response.data && Array.isArray(response.data.formats)) {
@@ -146,12 +174,12 @@
       clearTimeout(warmTimer);
       warmTimer = null;
     }
-    if (!isWatchPage()) return;
+    if (!isVideoPage()) return;
     const videoId = currentVideoId();
     if (!videoId || cachedFormats(videoId) || formatRequests.has(videoId)) return;
     warmTimer = setTimeout(() => {
       warmTimer = null;
-      if (isWatchPage() && currentVideoId() === videoId && !cachedFormats(videoId)) {
+      if (isVideoPage() && currentVideoId() === videoId && !cachedFormats(videoId)) {
         fetchFormats(videoId);
       }
     }, 350);
@@ -285,8 +313,19 @@
     });
   }
 
+  function shortsVideoId() {
+    const match = String(location.pathname || "").match(/^\/shorts\/([A-Za-z0-9_-]+)/);
+    return match ? match[1] : "";
+  }
+
+  function isShortsPage() {
+    return Boolean(shortsVideoId());
+  }
+
   function currentVideoId() {
     try {
+      const shortsId = shortsVideoId();
+      if (shortsId) return shortsId;
       return new URL(location.href).searchParams.get("v") || "";
     } catch {
       return "";
@@ -295,6 +334,35 @@
 
   function isWatchPage() {
     return location.pathname === "/watch" && Boolean(currentVideoId());
+  }
+
+  function isVideoPage() {
+    return (location.pathname === "/watch" || isShortsPage()) && Boolean(currentVideoId());
+  }
+
+  function videoUrlFor(videoId) {
+    return isShortsPage()
+      ? `https://www.youtube.com/shorts/${videoId}`
+      : `https://www.youtube.com/watch?v=${videoId}`;
+  }
+
+  function getActiveReel() {
+    return (
+      document.querySelector("ytd-reel-video-renderer[is-active]") ||
+      document.querySelector("ytd-reel-video-renderer")
+    );
+  }
+
+  function getActiveVideoElement() {
+    if (isShortsPage()) {
+      const activeReel = getActiveReel();
+      if (activeReel) {
+        const reelVideo = activeReel.querySelector("video.html5-main-video, video");
+        if (reelVideo) return reelVideo;
+      }
+      return document.querySelector("#shorts-player video, video.html5-main-video");
+    }
+    return document.querySelector("#movie_player video.html5-main-video, video.html5-main-video");
   }
 
   function resetClipState() {
@@ -306,7 +374,7 @@
   }
 
   function getVideoDuration() {
-    const video = document.querySelector("video.html5-main-video");
+    const video = getActiveVideoElement();
     if (video && Number.isFinite(video.duration) && video.duration > 0) {
       return video.duration;
     }
@@ -740,25 +808,70 @@
     return /Extension context invalidated/i.test(String(message || ""));
   }
 
+  function ensureShortsButton() {
+    document.querySelectorAll(".ytdl-yt-clip-overlay").forEach((node) => node.remove());
+    const activeReel = getActiveReel();
+    if (!activeReel) return;
+    const actionsBar = activeReel.querySelector("#actions");
+    if (!actionsBar) return;
+
+    if (!actionsBar.querySelector(".ytdl-shorts-action")) {
+      const wrap = document.createElement("div");
+      wrap.className = "ytdl-shorts-action";
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ytdl-shorts-btn";
+      btn.title = "Download";
+      btn.setAttribute("aria-label", "Download");
+      btn.innerHTML = ICON_DOWNLOAD;
+      btn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        togglePanel();
+      });
+
+      const label = document.createElement("span");
+      label.className = "ytdl-shorts-label";
+      label.textContent = "Download";
+
+      wrap.appendChild(btn);
+      wrap.appendChild(label);
+      actionsBar.appendChild(wrap);
+    }
+
+    updateButtonBusy();
+  }
+
   function ensureButton() {
     if (state.panel && !state.panel.isConnected) {
       state.panel = null;
       state.open = false;
     }
-    if (!isWatchPage()) {
-      document.querySelectorAll(".ytdl-button, .ytdl-yt-clip-overlay").forEach((node) => node.remove());
+    if (!isVideoPage()) {
+      document
+        .querySelectorAll(".ytdl-button, .ytdl-shorts-action, .ytdl-yt-clip-overlay")
+        .forEach((node) => node.remove());
       return;
     }
     if (document.querySelector("ytd-miniplayer[active]")) {
-      document.querySelectorAll(".ytdl-button, .ytdl-yt-clip-overlay").forEach((node) => node.remove());
+      document
+        .querySelectorAll(".ytdl-button, .ytdl-shorts-action, .ytdl-yt-clip-overlay")
+        .forEach((node) => node.remove());
       if (state.open) closePanel();
       return;
     }
     const activeId = currentVideoId();
-    if (state.videoId && activeId && state.videoId !== activeId) {
+    if (activeId && state.videoId !== activeId) {
       onNavigate();
       return;
     }
+
+    if (isShortsPage()) {
+      ensureShortsButton();
+      return;
+    }
+
     syncProgressClipBar();
     const controls = document.querySelector("#movie_player .ytp-right-controls");
     if (!controls) return;
@@ -786,15 +899,55 @@
   }
 
   function updateButtonBusy() {
-    const button = document.querySelector(".ytdl-button");
-    if (!button) return;
-    button.classList.toggle("ytdl-busy", Boolean(state.loading || (state.job && state.job.active)));
+    const busy = Boolean(state.loading || (state.job && state.job.active));
+    document.querySelectorAll(".ytdl-button, .ytdl-shorts-btn").forEach((button) => {
+      button.classList.toggle("ytdl-busy", busy);
+    });
   }
 
   function updatePanelPosition() {
     const panel = state.panel || document.querySelector(".ytdl-panel");
+    if (!panel) return;
+
+    if (isShortsPage()) {
+      panel.classList.add("ytdl-panel-shorts");
+      const activeReel = getActiveReel();
+      const actionsBar = activeReel && activeReel.querySelector("#actions");
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+
+      if (actionsBar) {
+        const rect = actionsBar.getBoundingClientRect();
+        const availableLeft = rect.left - 24;
+        if (availableLeft >= 280) {
+          const panelWidth = Math.min(392, Math.floor(availableLeft));
+          const rightOffset = Math.max(12, Math.round(vw - rect.left + 12));
+          const bottomOffset = Math.max(12, Math.min(vh - 200, Math.round(vh - rect.bottom)));
+          panel.style.width = `${panelWidth}px`;
+          panel.style.right = `${rightOffset}px`;
+          panel.style.left = "";
+          panel.style.bottom = `${bottomOffset}px`;
+          panel.style.maxHeight = `${Math.max(200, Math.round(vh - bottomOffset - 12))}px`;
+          return;
+        }
+      }
+
+      const fallbackWidth = Math.min(392, Math.max(260, vw - 24));
+      panel.style.width = `${fallbackWidth}px`;
+      panel.style.right = "12px";
+      panel.style.left = "";
+      panel.style.bottom = "12px";
+      panel.style.maxHeight = `${Math.max(200, Math.round(vh - 24))}px`;
+      return;
+    }
+
+    panel.classList.remove("ytdl-panel-shorts");
+    panel.style.width = "";
+    panel.style.left = "";
+    panel.style.right = "";
+
     const player = document.querySelector("#movie_player");
-    if (!panel || !player) return;
+    if (!player) return;
     const chromeBottom = player.querySelector(".ytp-chrome-bottom");
     const playerRect = player.getBoundingClientRect();
     if (playerRect.height <= 0) return;
@@ -826,13 +979,19 @@
   }
 
   function ensurePanel() {
-    const player = document.querySelector("#movie_player");
-    if (!player) return null;
-    let panel = player.querySelector(".ytdl-panel");
-    if (panel) return panel;
+    const shortsMode = isShortsPage();
+    const mountHost = shortsMode ? document.body : document.querySelector("#movie_player");
+    if (!mountHost) return null;
+    let panel = document.querySelector(".ytdl-panel");
+    if (panel) {
+      if (panel.parentElement !== mountHost) {
+        mountHost.appendChild(panel);
+      }
+      return panel;
+    }
 
     panel = document.createElement("div");
-    panel.className = "ytdl-panel";
+    panel.className = `ytdl-panel${shortsMode ? " ytdl-panel-shorts" : ""}`;
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-label", "Download options");
     panel.hidden = true;
@@ -848,6 +1007,7 @@
         <div class="ytdl-tabs" role="tablist" aria-label="Download type">
           <button class="ytdl-tab" type="button" role="tab" data-tab="video">Video</button>
           <button class="ytdl-tab" type="button" role="tab" data-tab="audio">Audio</button>
+          <button class="ytdl-tab" type="button" role="tab" data-tab="assets">Assets</button>
         </div>
         <div class="ytdl-codec-switch" role="radiogroup" aria-label="Codec preference" hidden>
           <button class="ytdl-codec-opt" type="button" role="radio" data-codec="best" title="Best quality available (VP9 / AV1 / H.264)">Best</button>
@@ -944,7 +1104,7 @@
 
     panel.querySelectorAll(".ytdl-clip-now").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const video = document.querySelector("video.html5-main-video");
+        const video = getActiveVideoElement();
         if (!video || !Number.isFinite(video.currentTime)) return;
         const field = btn.dataset.field;
         const formatted = formatInputTimestamp(video.currentTime, getVideoDuration());
@@ -971,7 +1131,7 @@
       send({ type: "YTDL_OPEN_FOLDER", filePath, downloadId });
     });
 
-    player.appendChild(panel);
+    mountHost.appendChild(panel);
     if (typeof ResizeObserver === "function") {
       const ro = new ResizeObserver(() => {
         if (state.open) {
@@ -979,16 +1139,20 @@
           updateBodyScrollFade();
         }
       });
-      ro.observe(player);
+      ro.observe(mountHost);
     }
     state.panel = panel;
     return panel;
   }
 
   async function togglePanel() {
-    if (state.open) {
+    const activeId = currentVideoId();
+    if (state.open && activeId && state.videoId === activeId) {
       closePanel();
       return;
+    }
+    if (activeId && state.videoId && state.videoId !== activeId) {
+      onNavigate();
     }
     const panel = ensurePanel();
     if (!panel) return;
@@ -1114,6 +1278,8 @@
       body.appendChild(buildErrorState());
     } else if (!state.formats) {
       body.appendChild(buildMessageState("Download", "Open a video and try again."));
+    } else if (state.activeTab === "assets") {
+      renderAssetsTab(body);
     } else {
       const dedupedList = getTabFormats(false);
       const rawList = getTabFormats(true);
@@ -1176,13 +1342,14 @@
   }
 
   function syncRowsUI() {
+    if (state.activeTab === "assets") return;
     const panel = state.panel || document.querySelector(".ytdl-panel");
     if (!panel) return;
     const list = getTabFormats(state.showAllFormats);
     const formatsById = new Map(list.map((f) => [f.id, f]));
     const clipValidation = validateClipState();
 
-    panel.querySelectorAll(".ytdl-body .ytdl-row").forEach((row) => {
+    panel.querySelectorAll(".ytdl-body .ytdl-row[data-format-id]").forEach((row) => {
       const format = formatsById.get(row.dataset.formatId);
       if (format) {
         const sub = row.querySelector(".ytdl-row-sub");
@@ -1211,9 +1378,16 @@
     const clipWrap = panel.querySelector(".ytdl-clip");
     if (!clipWrap) return;
 
-    const showClip = Boolean(state.formats && !state.loading && !state.error);
+    const showClip = Boolean(
+      state.formats && !state.loading && !state.error && state.activeTab !== "assets"
+    );
     clipWrap.hidden = !showClip;
-    if (!showClip) return;
+    if (!showClip) {
+      if (isShortsPage()) {
+        document.querySelectorAll(".ytdl-yt-clip-overlay").forEach((node) => node.remove());
+      }
+      return;
+    }
 
     const duration = getVideoDuration();
     const enableCb = clipWrap.querySelector(".ytdl-clip-enable");
@@ -1366,7 +1540,10 @@
     const player = document.querySelector("#movie_player");
     const existingOverlays = document.querySelectorAll(".ytdl-yt-clip-overlay");
     const duration = getVideoDuration();
+    const progressBar = player ? player.querySelector(".ytp-progress-bar") : null;
     const shouldShow =
+      !isShortsPage() &&
+      Boolean(progressBar) &&
       Boolean(state.clip.enabled) &&
       isWatchPage() &&
       !document.querySelector("ytd-miniplayer[active]") &&
@@ -1377,9 +1554,6 @@
       existingOverlays.forEach((node) => node.remove());
       return;
     }
-
-    const progressBar = player.querySelector(".ytp-progress-bar");
-    if (!progressBar) return;
 
     const overlay = ensureProgressClipOverlay(progressBar);
     const rangeEl = overlay.querySelector(".ytdl-yt-clip-range");
@@ -1537,6 +1711,182 @@
     return row;
   }
 
+  function buildSubtitleOptions(formatsData) {
+    const options = [];
+    const manual = Array.isArray(formatsData && formatsData.subtitles) ? formatsData.subtitles : [];
+    const auto = Array.isArray(formatsData && formatsData.automatic_captions)
+      ? formatsData.automatic_captions
+      : [];
+
+    for (const item of manual) {
+      if (!item || !item.code) continue;
+      options.push({
+        key: `manual:${item.code}`,
+        code: item.code,
+        auto: false,
+        label: item.name && item.name !== item.code ? item.name : item.code
+      });
+    }
+    for (const item of auto) {
+      if (!item || !item.code) continue;
+      const base = item.name && item.name !== item.code ? item.name : item.code;
+      options.push({
+        key: `auto:${item.code}`,
+        code: item.code,
+        auto: true,
+        label: /\(auto/i.test(base) ? base : `${base} (Auto)`
+      });
+    }
+    return options;
+  }
+
+  function pickDefaultSubtitleOption(options) {
+    if (!options.length) return null;
+    return (
+      options.find((o) => !o.auto && /^en$/i.test(o.code)) ||
+      options.find((o) => !o.auto && /^en(?:-|$)/i.test(o.code)) ||
+      options.find((o) => o.auto && /^en(?:-orig)?$/i.test(o.code)) ||
+      options.find((o) => o.auto && /^en(?:-|$)/i.test(o.code)) ||
+      options[0]
+    );
+  }
+
+  function renderAssetsTab(body) {
+    const listEl = document.createElement("div");
+    listEl.className = "ytdl-list";
+
+    // Thumbnail row
+    const thumbRow = document.createElement("button");
+    thumbRow.type = "button";
+    thumbRow.className = "ytdl-row";
+    thumbRow.innerHTML = `
+      <span class="ytdl-row-main">
+        <span class="ytdl-row-head"><span class="ytdl-row-res">Thumbnail (Max Res)</span></span>
+        <span class="ytdl-row-sub">JPG · Highest available</span>
+      </span>
+      <span class="ytdl-row-dl" aria-hidden="true">${ICON_DOWNLOAD}</span>
+    `;
+    thumbRow.addEventListener("click", () => startAssetDownload({ assetType: "thumbnail" }));
+    listEl.appendChild(thumbRow);
+
+    // Subtitles row
+    const subOptions = buildSubtitleOptions(state.formats);
+    const selectedOpt =
+      subOptions.find((o) => o.key === state.selectedSubKey) ||
+      pickDefaultSubtitleOption(subOptions);
+    if (selectedOpt) state.selectedSubKey = selectedOpt.key;
+
+    const subRow = document.createElement("div");
+    subRow.className = `ytdl-row ytdl-row-asset${subOptions.length ? "" : " ytdl-row-disabled"}`;
+
+    const subMain = document.createElement("div");
+    subMain.className = "ytdl-row-main";
+    subMain.innerHTML = `
+      <span class="ytdl-row-head"><span class="ytdl-row-res">Subtitles (.srt)</span></span>
+      <span class="ytdl-row-sub">${subOptions.length ? "SRT · Manual & auto captions" : "No captions available"}</span>
+    `;
+
+    const subControls = document.createElement("div");
+    subControls.className = "ytdl-asset-controls";
+
+    if (subOptions.length) {
+      const select = document.createElement("select");
+      select.className = "ytdl-asset-select";
+      select.setAttribute("aria-label", "Subtitle language");
+      for (const opt of subOptions) {
+        const optionEl = document.createElement("option");
+        optionEl.value = opt.key;
+        optionEl.textContent = opt.label;
+        if (selectedOpt && opt.key === selectedOpt.key) optionEl.selected = true;
+        select.appendChild(optionEl);
+      }
+      select.addEventListener("click", (event) => event.stopPropagation());
+      select.addEventListener("change", () => {
+        state.selectedSubKey = select.value;
+      });
+      subControls.appendChild(select);
+    }
+
+    const dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "ytdl-row-dl-btn";
+    dlBtn.setAttribute("aria-label", "Download subtitles");
+    dlBtn.title = subOptions.length ? "Download subtitles (.srt)" : "No captions available";
+    dlBtn.disabled = !subOptions.length;
+    dlBtn.innerHTML = ICON_DOWNLOAD;
+    dlBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const chosen =
+        subOptions.find((o) => o.key === state.selectedSubKey) ||
+        pickDefaultSubtitleOption(subOptions);
+      if (!chosen) return;
+      startAssetDownload({ assetType: "subtitles", lang: chosen.code, auto: chosen.auto });
+    });
+
+    subControls.appendChild(dlBtn);
+    subRow.appendChild(subMain);
+    subRow.appendChild(subControls);
+    listEl.appendChild(subRow);
+
+    body.appendChild(listEl);
+  }
+
+  async function launchDownloadJob(label, isClip, payload) {
+    if (state.job && state.job.active) {
+      showToast("A download is already in progress", true);
+      return;
+    }
+
+    const job = {
+      active: true,
+      id: null,
+      downloadId: null,
+      label,
+      isClip,
+      percent: 0,
+      state: "starting",
+      speed: "",
+      eta: "",
+      stageLabel: "",
+      filename: "",
+      filePath: ""
+    };
+    state.job = job;
+    updateButtonBusy();
+    renderFooter();
+
+    const response = await send(payload);
+
+    if (state.job !== job) return;
+
+    if (!response.ok) {
+      if (job.active) failJob(response.error, response.code);
+      return;
+    }
+
+    const jobId = response.data && response.data.jobId;
+    if (!jobId) {
+      if (job.active) failJob("The companion returned an invalid response");
+      return;
+    }
+
+    job.id = jobId;
+    if (!job.active) {
+      send({ type: "YTDL_CANCEL", jobId });
+    }
+  }
+
+  async function startAssetDownload({ assetType, lang = "", auto = false }) {
+    const label = assetType === "thumbnail" ? "Thumbnail (.jpg)" : `Subtitles (${lang}.srt)`;
+    return launchDownloadJob(label, false, {
+      type: "YTDL_DOWNLOAD_ASSET",
+      url: videoUrlFor(state.videoId),
+      assetType,
+      lang,
+      auto: Boolean(auto)
+    });
+  }
+
   async function startDownload(format) {
     if (state.job && state.job.active) {
       showToast("A download is already in progress", true);
@@ -1563,27 +1913,9 @@
         : `${resolutionTier(format).label}${format.fps && format.fps > 30 ? ` ${Math.round(format.fps)}fps` : ""}`;
     const label = clipValidation.active ? `${baseLabel} · clip` : baseLabel;
 
-    const job = {
-      active: true,
-      id: null,
-      downloadId: null,
-      label,
-      isClip: clipValidation.active,
-      percent: 0,
-      state: "starting",
-      speed: "",
-      eta: "",
-      stageLabel: "",
-      filename: "",
-      filePath: ""
-    };
-    state.job = job;
-    updateButtonBusy();
-    renderFooter();
-
     const payload = {
       type: "YTDL_START",
-      url: `https://www.youtube.com/watch?v=${state.videoId}`,
+      url: videoUrlFor(state.videoId),
       formatId: format.id,
       kind: format.kind,
       ext: format.ext,
@@ -1598,25 +1930,7 @@
       if (duration) payload.duration = duration;
     }
 
-    const response = await send(payload);
-
-    if (state.job !== job) return;
-
-    if (!response.ok) {
-      if (job.active) failJob(response.error, response.code);
-      return;
-    }
-
-    const jobId = response.data && response.data.jobId;
-    if (!jobId) {
-      if (job.active) failJob("The companion returned an invalid response");
-      return;
-    }
-
-    job.id = jobId;
-    if (!job.active) {
-      send({ type: "YTDL_CANCEL", jobId });
-    }
+    return launchDownloadJob(label, clipValidation.active, payload);
   }
 
   function markSaved() {
@@ -1769,15 +2083,15 @@
   }
 
   function showToast(message, isError) {
-    const player = document.querySelector("#movie_player");
-    if (!player) return;
-    const existing = player.querySelector(".ytdl-toast");
-    if (existing) existing.remove();
+    const shortsMode = isShortsPage();
+    const host = shortsMode ? document.body : document.querySelector("#movie_player");
+    if (!host) return;
+    document.querySelectorAll(".ytdl-toast").forEach((node) => node.remove());
     const toast = document.createElement("div");
-    toast.className = `ytdl-toast${isError ? " ytdl-toast-error" : ""}`;
+    toast.className = `ytdl-toast${isError ? " ytdl-toast-error" : ""}${shortsMode ? " ytdl-toast-fixed" : ""}`;
     toast.innerHTML = `${isError ? ICON_ALERT : ICON_CHECK}<span></span>`;
     toast.querySelector("span").textContent = message;
-    player.appendChild(toast);
+    host.appendChild(toast);
     setTimeout(() => toast.remove(), 3800);
   }
 
@@ -1796,6 +2110,7 @@
     state.loading = false;
     state.activeTab = "video";
     state.showAllFormats = false;
+    state.selectedSubKey = null;
     state.loadToken += 1;
     resetClipState();
     syncProgressClipBar();
@@ -1808,8 +2123,54 @@
     scheduleWarmFormats();
   }
 
+  let shortsSyncQueued = false;
+  function scheduleShortsSync() {
+    if (shortsSyncQueued) return;
+    shortsSyncQueued = true;
+    queueMicrotask(() => {
+      shortsSyncQueued = false;
+      if (!isShortsPage()) return;
+      onNavigate();
+      setTimeout(() => {
+        if (isShortsPage()) onNavigate();
+      }, 80);
+    });
+  }
+
+  if (typeof MutationObserver === "function" && document.body) {
+    const shortsObserver = new MutationObserver((mutations) => {
+      if (!isShortsPage()) return;
+      for (const m of mutations) {
+        if (m.type === "attributes" && m.target && m.target.tagName === "YTD-REEL-VIDEO-RENDERER") {
+          scheduleShortsSync();
+          return;
+        }
+        if (m.type === "childList") {
+          for (const node of m.addedNodes) {
+            if (
+              node &&
+              node.nodeType === 1 &&
+              (node.tagName === "YTD-REEL-VIDEO-RENDERER" ||
+                (node.querySelector && node.querySelector("ytd-reel-video-renderer[is-active], #actions")))
+            ) {
+              scheduleShortsSync();
+              return;
+            }
+          }
+        }
+      }
+    });
+    shortsObserver.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["is-active"]
+    });
+  }
+
   document.addEventListener("yt-navigate-finish", onNavigate);
   document.addEventListener("yt-page-data-updated", onNavigate);
+  window.addEventListener("popstate", onNavigate);
   document.addEventListener("fullscreenchange", () => {
     ensureButton();
     if (state.open) {
@@ -1842,7 +2203,9 @@
       if (
         panel.contains(event.target) ||
         (event.target.closest &&
-          (event.target.closest(".ytdl-button") || event.target.closest(".ytdl-yt-clip-overlay")))
+          (event.target.closest(".ytdl-button") ||
+            event.target.closest(".ytdl-shorts-btn") ||
+            event.target.closest(".ytdl-yt-clip-overlay")))
       ) {
         return;
       }
@@ -1851,6 +2214,7 @@
     true
   );
 
+  ensureFonts();
   loadPremiereSetting();
   setInterval(ensureButton, 1000);
   ensureButton();

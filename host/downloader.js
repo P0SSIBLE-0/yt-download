@@ -19,7 +19,13 @@ const MIME_TYPES = {
   ".opus": "audio/ogg",
   ".ogg": "audio/ogg",
   ".aac": "audio/aac",
-  ".wav": "audio/wav"
+  ".wav": "audio/wav",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".srt": "application/x-subrip",
+  ".vtt": "text/vtt"
 };
 
 const MAX_ACTIVE_JOBS = 3;
@@ -142,6 +148,19 @@ function killProcessTree(child, sync = false) {
   }
 }
 
+function extractCaptionLanguages(captionMap) {
+  if (!captionMap || typeof captionMap !== "object") return [];
+  const entries = [];
+  for (const [code, tracks] of Object.entries(captionMap)) {
+    const cleanCode = String(code || "").trim();
+    if (!cleanCode || cleanCode === "live_chat") continue;
+    const first = Array.isArray(tracks) ? tracks.find((t) => t && t.name) : null;
+    const name = first && first.name ? String(first.name).trim().slice(0, 80) : cleanCode;
+    entries.push({ code: cleanCode.slice(0, 24), name });
+  }
+  return entries;
+}
+
 function normalizeFormats(info) {
   const formats = [];
   const seen = new Set();
@@ -197,6 +216,8 @@ function normalizeFormats(info) {
     isLive: Boolean(
       info.is_live || info.live_status === "is_live" || info.live_status === "is_upcoming"
     ),
+    subtitles: extractCaptionLanguages(info.subtitles),
+    automatic_captions: extractCaptionLanguages(info.automatic_captions),
     formats
   };
 
@@ -206,6 +227,9 @@ function normalizeFormats(info) {
     Buffer.byteLength(JSON.stringify(normalized), "utf8") > MAX_MESSAGE_BYTES
   ) {
     normalized.formats.pop();
+  }
+  if (Buffer.byteLength(JSON.stringify(normalized), "utf8") > MAX_MESSAGE_BYTES) {
+    normalized.automatic_captions = normalized.automatic_captions.slice(0, 25);
   }
 
   return normalized;
@@ -654,6 +678,66 @@ class Downloader extends EventEmitter {
       ffmpeg: ff.code === 0
     };
     return this.toolInfo;
+  }
+
+  async getYtDlpVersion() {
+    const res = await runCommand(this.ytdlp, ["--version"], 15000);
+    if (res.code !== 0 || !res.stdout.trim()) {
+      return {
+        ok: false,
+        version: null,
+        message: cleanError(res.stderr || res.stdout) || "yt-dlp was not found on PATH"
+      };
+    }
+    const version = res.stdout.trim().split(/\r?\n/)[0].trim();
+    return { ok: true, version, message: `yt-dlp ${version}` };
+  }
+
+  async updateYtDlp() {
+    const res = await runCommand(this.ytdlp, ["-U"], 120000);
+    const combined = `${res.stdout || ""}\n${res.stderr || ""}`
+      .replace(/\x1b\[[0-9;]*m/g, "")
+      .trim();
+    const lines = combined
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    this.toolInfo = null;
+
+    const errorLine = lines.find((line) => /^ERROR:/i.test(line));
+    const managedHint = lines.find((line) =>
+      /installed yt-dlp with|pip|winget|scoop|choco|brew|package manager|self-update|cannot update/i.test(
+        line
+      )
+    );
+
+    if (res.code !== 0 || errorLine) {
+      const rawMsg =
+        (managedHint || errorLine || lines[lines.length - 1] || "Failed to update yt-dlp")
+          .replace(/^ERROR:\s*/i, "")
+          .slice(0, 320);
+      return { ok: false, message: rawMsg };
+    }
+
+    const updatedMatch = combined.match(/Updated yt-dlp to\s+([^\s.!]+(?:\.[^\s.!]+)*)/i);
+    const upToDateMatch = combined.match(/up to date\s*\(([^)]+)\)/i);
+    let version = (updatedMatch && updatedMatch[1]) || (upToDateMatch && upToDateMatch[1]) || null;
+    if (!version) {
+      const verRes = await this.getYtDlpVersion();
+      if (verRes.ok) version = verRes.version;
+    }
+
+    let message = "yt-dlp is up to date";
+    if (updatedMatch) {
+      message = `Updated to ${updatedMatch[1]}`;
+    } else if (/up to date/i.test(combined)) {
+      message = version ? `Already up to date (${version})` : "Already up to date";
+    } else if (lines.length) {
+      message = lines[lines.length - 1].slice(0, 200);
+    }
+
+    return { ok: true, version, message };
   }
 
   async getHealth() {
@@ -1380,6 +1464,225 @@ class Downloader extends EventEmitter {
     };
 
     runAttempt(false);
+    return jobId;
+  }
+
+  async startAssetDownload({
+    url: rawUrl,
+    type,
+    lang = "",
+    auto = false,
+    requestId,
+    saveToDownloads = true
+  }) {
+    const target = validateUrl(rawUrl);
+    if (!target) {
+      const err = new Error("A valid YouTube URL is required");
+      err.statusCode = 400;
+      throw err;
+    }
+    const assetType = type === "thumbnail" || type === "subtitles" ? type : "";
+    if (!assetType) {
+      const err = new Error("type must be 'thumbnail' or 'subtitles'");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanLang = String(lang || "").trim();
+    if (assetType === "subtitles" && !/^[A-Za-z0-9_-]{1,24}$/.test(cleanLang)) {
+      const err = new Error("A valid subtitle language code is required");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const tools = await this.checkTools();
+    if (!tools.ytdlp) {
+      const err = new Error("yt-dlp was not found on PATH");
+      err.statusCode = 503;
+      throw err;
+    }
+
+    if (this.activeJobCount() >= this.maxActiveJobs) {
+      const err = new Error(
+        `Too many downloads in progress (${this.maxActiveJobs} max). Wait for one to finish.`
+      );
+      err.statusCode = 429;
+      throw err;
+    }
+
+    const jobId = crypto.randomBytes(8).toString("hex");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ytdl-"));
+    const job = {
+      id: jobId,
+      requestId,
+      dir,
+      saveToDownloads,
+      state: "downloading",
+      percent: 0,
+      speed: "",
+      eta: "",
+      stageLabel: assetType === "thumbnail" ? "Downloading thumbnail…" : "Downloading subtitles…",
+      filename: "",
+      file: "",
+      filePath: "",
+      error: "",
+      createdAt: Date.now(),
+      servedAt: 0,
+      lastProgressAt: 0,
+      lastEmittedState: "",
+      handoffServer: null,
+      handoffTimer: null,
+      child: null
+    };
+    this.jobs.set(jobId, job);
+
+    const outputTemplate = path.join(dir, "%(title).140s [%(id)s].%(ext)s");
+    const args = [
+      "--no-playlist",
+      "--newline",
+      "--no-warnings",
+      "--no-mtime",
+      "--skip-download"
+    ];
+    if (assetType === "thumbnail") {
+      args.push("--write-thumbnail", "--convert-thumbnails", "jpg");
+    } else {
+      args.push(auto ? "--write-auto-sub" : "--write-sub", "--sub-lang", cleanLang, "--convert-subs", "srt");
+    }
+    args.push("-o", outputTemplate, target);
+
+    process.nextTick(() => {
+      if (job.state !== "downloading") return;
+      this.emit("progress", {
+        requestId: job.requestId,
+        jobId: job.id,
+        state: job.state,
+        percent: 0,
+        speed: "",
+        eta: "",
+        stageLabel: job.stageLabel
+      });
+    });
+
+    const child = spawn(this.ytdlp, args, { windowsHide: true });
+    job.child = child;
+    let stderrTail = "";
+
+    child.stderr.on("data", (data) => {
+      stderrTail += data.toString("utf8");
+      if (stderrTail.length > 256 * 1024) stderrTail = stderrTail.slice(-128 * 1024);
+    });
+
+    child.on("error", (err) => {
+      if (job.state === "cancelled") return;
+      job.state = "error";
+      job.error = String(err.message || err);
+      this.cleanupJobDir(job);
+      this.emit("error", {
+        requestId: job.requestId,
+        jobId: job.id,
+        state: "error",
+        error: job.error,
+        stderr: stderrTail
+      });
+    });
+
+    child.on("close", async (code) => {
+      if (job.state === "error" || job.state === "cancelled") return;
+      if (code !== 0) {
+        job.state = "error";
+        job.error = cleanError(stderrTail);
+        this.cleanupJobDir(job);
+        this.emit("error", {
+          requestId: job.requestId,
+          jobId: job.id,
+          state: "error",
+          error: job.error,
+          stderr: stderrTail
+        });
+        return;
+      }
+
+      try {
+        const preferredExt = assetType === "thumbnail" ? /\.jpe?g$/i : /\.srt$/i;
+        const files = fs
+          .readdirSync(dir)
+          .filter((name) => !/\.(part|ytdl|temp)$/i.test(name))
+          .map((name) => {
+            const full = path.join(dir, name);
+            let size = 0;
+            try {
+              size = fs.statSync(full).size;
+            } catch {}
+            return { name, full, size, preferred: preferredExt.test(name) ? 1 : 0 };
+          })
+          .filter((entry) => entry.size > 0)
+          .sort((a, b) => b.preferred - a.preferred || b.size - a.size);
+
+        if (!files.length) {
+          job.state = "error";
+          job.error =
+            assetType === "thumbnail"
+              ? "No thumbnail was available for this video"
+              : `No ${cleanLang} subtitles were available for this video`;
+          this.cleanupJobDir(job);
+          this.emit("error", {
+            requestId: job.requestId,
+            jobId: job.id,
+            state: "error",
+            error: job.error,
+            stderr: stderrTail
+          });
+          return;
+        }
+
+        const output = files[0];
+        if (job.saveToDownloads) {
+          const downloadsDir = await this.getDownloadsDir(true);
+          const destPath = uniqueTargetPath(downloadsDir, output.name);
+          await moveFile(output.full, destPath);
+          job.file = destPath;
+          job.filePath = destPath;
+          job.filename = path.basename(destPath);
+          this.cleanupJobDir(job);
+        } else {
+          job.file = output.full;
+          job.filePath = output.full;
+          job.filename = output.name;
+        }
+
+        job.percent = 100;
+        job.speed = "";
+        job.eta = "";
+        job.stageLabel = "";
+        job.state = "done";
+
+        this.emit("done", {
+          requestId: job.requestId,
+          jobId: job.id,
+          state: "done",
+          percent: 100,
+          filename: job.filename,
+          filePath: job.filePath
+        });
+      } catch (err) {
+        if (job.state === "cancelled") {
+          this.cleanupJobDir(job);
+          return;
+        }
+        job.state = "error";
+        job.error = String(err.message || err);
+        this.cleanupJobDir(job);
+        this.emit("error", {
+          requestId: job.requestId,
+          jobId: job.id,
+          state: "error",
+          error: job.error,
+          stderr: stderrTail
+        });
+      }
+    });
+
     return jobId;
   }
 

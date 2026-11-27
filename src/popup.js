@@ -6,6 +6,10 @@ const copyBtn = document.getElementById("copy-cmd");
 const testButton = document.getElementById("test");
 const openFolderButton = document.getElementById("open-folder");
 const guideButton = document.getElementById("guide");
+const updateYtDlpButton = document.getElementById("update-ytdlp");
+const ytDlpStatusEl = document.getElementById("ytdlp-status");
+const useCookiesCheckbox = document.getElementById("use-cookies");
+const USE_COOKIES_KEY = "ytdlUseCookies";
 
 const extId = chrome.runtime.id || "<EXTENSION_ID>";
 installCmdInput.value = `.\\host\\install-host.ps1 ${extId}`;
@@ -68,7 +72,10 @@ copyBtn.addEventListener("click", async () => {
   }
 });
 
-testButton.addEventListener("click", testConnection);
+testButton.addEventListener("click", () => {
+  testConnection();
+  refreshYtDlpVersion();
+});
 
 openFolderButton.addEventListener("click", async () => {
   await send({ type: "YTDL_OPEN_FOLDER" });
@@ -78,4 +85,60 @@ guideButton.addEventListener("click", () => {
   chrome.tabs.create({ url: chrome.runtime.getURL("src/setup.html") });
 });
 
+if (useCookiesCheckbox && chrome.storage && chrome.storage.local) {
+  chrome.storage.local.get({ [USE_COOKIES_KEY]: true }, (items) => {
+    useCookiesCheckbox.checked = items[USE_COOKIES_KEY] !== false;
+  });
+  useCookiesCheckbox.addEventListener("change", () => {
+    chrome.storage.local.set({ [USE_COOKIES_KEY]: useCookiesCheckbox.checked });
+  });
+}
+
+function setYtDlpStatus(message, tone = "") {
+  if (!ytDlpStatusEl) return;
+  ytDlpStatusEl.textContent = message;
+  ytDlpStatusEl.title = message;
+  ytDlpStatusEl.className = `muted-status${tone ? ` ${tone}` : ""}`;
+}
+
+async function refreshYtDlpVersion() {
+  if (!ytDlpStatusEl) return;
+  setYtDlpStatus("Checking version…");
+  const response = await send({ type: "YTDL_GET_YTDLP_VERSION" });
+  if (response.ok && response.data && response.data.version) {
+    setYtDlpStatus(`Version ${response.data.version}`);
+  } else {
+    const reason =
+      (response.data && response.data.message) ||
+      response.error ||
+      "Unable to check yt-dlp version";
+    setYtDlpStatus(reason, "is-warn");
+  }
+}
+
+async function runYtDlpUpdate() {
+  if (!updateYtDlpButton || updateYtDlpButton.disabled) return;
+  updateYtDlpButton.disabled = true;
+  updateYtDlpButton.innerHTML =
+    '<span class="btn-spinner" aria-hidden="true"></span><span>Updating...</span>';
+  setYtDlpStatus("Checking for updates…");
+
+  const response = await send({ type: "YTDL_UPDATE_YTDLP" });
+  updateYtDlpButton.disabled = false;
+  updateYtDlpButton.textContent = "Update yt-dlp";
+
+  if (response && response.ok) {
+    setYtDlpStatus(response.message || "Already up to date", "is-ok");
+    testConnection();
+  } else {
+    const msg = (response && (response.message || response.error)) || "Failed to update yt-dlp";
+    setYtDlpStatus(msg, "is-warn");
+  }
+}
+
+if (updateYtDlpButton) {
+  updateYtDlpButton.addEventListener("click", runYtDlpUpdate);
+}
+
 testConnection();
+refreshYtDlpVersion();

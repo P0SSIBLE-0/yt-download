@@ -6,6 +6,20 @@
 <link rel="icon" type="image/svg+xml" href="../icons/favicon.svg">
 <title>YouTube Downloader</title>
 <style>
+  @font-face {
+    font-family: "Geist Sans";
+    src: url("../fonts/Geist-Variable.woff2") format("woff2");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+  }
+  @font-face {
+    font-family: "Geist Mono";
+    src: url("../fonts/GeistMono-Variable.woff2") format("woff2");
+    font-weight: 100 900;
+    font-style: normal;
+    font-display: swap;
+  }
   :root {
     color-scheme: dark;
   }
@@ -17,9 +31,8 @@
     margin: 0;
     padding: 16px;
     color: #f1f1f1;
-    font-family: "SF Pro Text", "SF Pro Display", -apple-system, BlinkMacSystemFont,
-      "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", Inter, Roboto, system-ui,
-      sans-serif;
+    font-family: "Geist Sans", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Roboto, system-ui, sans-serif;
     font-size: 12.5px;
     background: #0f0f0f;
   }
@@ -141,7 +154,7 @@
     width: 100%;
     padding: 8px 10px;
     color: #d8f0ff;
-    font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-family: "Geist Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
     font-size: 11px;
     background: #0f0f0f;
     border: 1px solid rgba(255, 255, 255, 0.12);
@@ -182,6 +195,49 @@
   .ghost:hover {
     background: rgba(255, 255, 255, 0.14);
   }
+  .compact-btn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 11px;
+    white-space: nowrap;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .compact-btn:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+  .compact-btn:disabled:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .btn-spinner {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1.5px solid rgba(255, 255, 255, 0.25);
+    border-top-color: #ffffff;
+    animation: spin 0.75s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  .status-text .muted-status {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.35;
+    color: #9a9a9a;
+  }
+  .status-text .muted-status.is-ok {
+    color: #cfcfcf;
+  }
+  .status-text .muted-status.is-warn {
+    color: #e2a8a8;
+  }
   .steps h2 {
     margin: 0 0 7px;
     color: #a8a8a8;
@@ -189,6 +245,28 @@
     font-weight: 500;
     text-transform: uppercase;
     letter-spacing: 0.6px;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    margin: 0;
+    color: inherit;
+    font-size: inherit;
+    font-weight: normal;
+    text-transform: none;
+    letter-spacing: normal;
+    cursor: pointer;
+  }
+  .toggle-row input {
+    flex: 0 0 auto;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: #f1f1f1;
+    cursor: pointer;
   }
   .steps ol {
     margin: 0;
@@ -204,7 +282,7 @@
   code {
     padding: 1px 5px;
     color: #e6e6e6;
-    font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-family: "Geist Mono", ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
     font-size: 10.5px;
     background: rgba(255, 255, 255, 0.08);
     border-radius: 5px;
@@ -238,6 +316,14 @@
     </button>
   </section>
 
+  <section class="status-card">
+    <div class="status-text">
+      <strong>yt-dlp</strong>
+      <span id="ytdlp-status" class="muted-status">Checking version…</span>
+    </div>
+    <button class="ghost compact-btn" id="update-ytdlp" type="button">Update yt-dlp</button>
+  </section>
+
   <section class="card">
     <label for="install-cmd">Installer command (PowerShell)</label>
     <input id="install-cmd" class="cmd-box" type="text" readonly spellcheck="false">
@@ -246,6 +332,16 @@
       <button class="ghost" id="open-folder" type="button">Downloads</button>
       <button class="ghost" id="guide" type="button">Setup guide</button>
     </div>
+  </section>
+
+  <section class="status-card">
+    <label class="toggle-row" for="use-cookies">
+      <div class="status-text">
+        <strong>Use browser cookies</strong>
+        <span>Helps with age-restricted or signed-in videos</span>
+      </div>
+      <input id="use-cookies" type="checkbox" checked>
+    </label>
   </section>
 
   <section class="steps">

@@ -1,4 +1,5 @@
 const NATIVE_HOST = "com.ytdownload.host";
+const USE_COOKIES_KEY = "ytdlUseCookies";
 
 let nativePort = null;
 let requestSeq = 0;
@@ -218,13 +219,20 @@ function handleNativeMessage(msg) {
   if (!msg || typeof msg !== "object") return;
 
   const requestId = msg.requestId || null;
-  if (requestId && pendingRequests.has(requestId)) {
+  const isAsyncJobEvent =
+    msg.type === "progress" || msg.type === "done" || msg.type === "cancelled";
+  if (requestId && !isAsyncJobEvent && pendingRequests.has(requestId)) {
     const entry = pendingRequests.get(requestId);
     clearTimeout(entry.timer);
     pendingRequests.delete(requestId);
 
     const owner = requestOwners.get(requestId);
-    if (entry.action === "download" && msg.ok && msg.data && msg.data.jobId) {
+    if (
+      (entry.action === "download" || entry.action === "downloadAsset") &&
+      msg.ok &&
+      msg.data &&
+      msg.data.jobId
+    ) {
       if (owner) {
         activeJobs.set(msg.data.jobId, {
           requestId,
@@ -354,6 +362,42 @@ function sendToNative(action, payload = {}, timeoutMs = 15000, ownerPort = null)
   });
 }
 
+async function shouldUseCookies() {
+  try {
+    if (chrome.storage && chrome.storage.local) {
+      const items = await chrome.storage.local.get({ [USE_COOKIES_KEY]: true });
+      return items[USE_COOKIES_KEY] !== false;
+    }
+  } catch {}
+  return true;
+}
+
+async function getYouTubeNetscapeCookies() {
+  try {
+    if (!chrome.cookies || typeof chrome.cookies.getAll !== "function") return "";
+    const cookies = await chrome.cookies.getAll({ domain: "youtube.com" });
+    if (!Array.isArray(cookies) || cookies.length === 0) return "";
+
+    const sanitizeField = (val) => String(val == null ? "" : val).replace(/[\r\n\t]/g, "");
+    const lines = ["# Netscape HTTP Cookie File"];
+    for (const c of cookies) {
+      if (!c || !c.domain || !c.name) continue;
+      const rawDomain = sanitizeField(c.domain);
+      const domain = !c.hostOnly && !rawDomain.startsWith(".") ? `.${rawDomain}` : rawDomain;
+      const includeSubdomains = c.hostOnly ? "FALSE" : "TRUE";
+      const cookiePath = sanitizeField(c.path || "/");
+      const secure = c.secure ? "TRUE" : "FALSE";
+      const expiration = c.expirationDate ? Math.floor(c.expirationDate) : 0;
+      lines.push(
+        `${domain}\t${includeSubdomains}\t${cookiePath}\t${secure}\t${expiration}\t${sanitizeField(c.name)}\t${sanitizeField(c.value)}`
+      );
+    }
+    return lines.length > 1 ? `${lines.join("\n")}\n` : "";
+  } catch {
+    return "";
+  }
+}
+
 async function handleExtensionMessage(msg, sender, contentPort = null) {
   switch (msg.type) {
     case "YTDL_PING":
@@ -362,10 +406,33 @@ async function handleExtensionMessage(msg, sender, contentPort = null) {
     case "YTDL_HEALTH":
       return sendToNative("health", {}, 8000);
 
-    case "YTDL_FORMATS":
-      return sendToNative("formats", { url: msg.url }, 90000);
+    case "YTDL_GET_YTDLP_VERSION":
+      return sendToNative("getYtDlpVersion", {}, 15000);
 
-    case "YTDL_START":
+    case "YTDL_UPDATE_YTDLP": {
+      const res = await sendToNative("updateYtDlp", {}, 120000);
+      return {
+        ok: Boolean(res.ok),
+        message: (res.data && res.data.message) || res.error || "Failed to update yt-dlp",
+        version: (res.data && res.data.version) || null,
+        code: res.code || null
+      };
+    }
+
+    case "YTDL_FORMATS": {
+      const cookiesTxt = (await shouldUseCookies()) ? await getYouTubeNetscapeCookies() : "";
+      return sendToNative(
+        "formats",
+        {
+          url: msg.url,
+          ...(cookiesTxt ? { cookiesTxt } : {})
+        },
+        90000
+      );
+    }
+
+    case "YTDL_START": {
+      const cookiesTxt = (await shouldUseCookies()) ? await getYouTubeNetscapeCookies() : "";
       return sendToNative(
         "download",
         {
@@ -378,11 +445,29 @@ async function handleExtensionMessage(msg, sender, contentPort = null) {
           ...(typeof msg.vcodec === "string" ? { vcodec: msg.vcodec } : {}),
           ...(typeof msg.acodec === "string" ? { acodec: msg.acodec } : {}),
           ...(msg.clip ? { clip: msg.clip } : {}),
-          ...(typeof msg.duration === "number" ? { duration: msg.duration } : {})
+          ...(typeof msg.duration === "number" ? { duration: msg.duration } : {}),
+          ...(cookiesTxt ? { cookiesTxt } : {})
         },
         15000,
         contentPort
       );
+    }
+
+    case "YTDL_DOWNLOAD_ASSET": {
+      const cookiesTxt = (await shouldUseCookies()) ? await getYouTubeNetscapeCookies() : "";
+      return sendToNative(
+        "downloadAsset",
+        {
+          url: msg.url,
+          type: msg.assetType,
+          ...(typeof msg.lang === "string" ? { lang: msg.lang } : {}),
+          ...(typeof msg.auto === "boolean" ? { auto: msg.auto } : {}),
+          ...(cookiesTxt ? { cookiesTxt } : {})
+        },
+        15000,
+        contentPort
+      );
+    }
 
     case "YTDL_STATUS":
       if (!validJobId(msg.jobId)) return { ok: false, error: "invalid_job_id" };
@@ -391,6 +476,12 @@ async function handleExtensionMessage(msg, sender, contentPort = null) {
     case "YTDL_CANCEL":
       if (!validJobId(msg.jobId)) return { ok: false, error: "invalid_job_id" };
       return sendToNative("cancel", { jobId: msg.jobId }, 8000);
+
+    case "YTDL_REVEAL_FILE":
+      if (typeof msg.filePath !== "string" || !msg.filePath.trim()) {
+        return { ok: false, error: "File path is unavailable" };
+      }
+      return sendToNative("revealFile", { filePath: msg.filePath }, 5000);
 
     case "YTDL_OPEN_FOLDER": {
       if (Number.isInteger(msg.downloadId) && chrome.downloads && typeof chrome.downloads.show === "function") {

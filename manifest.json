@@ -4,9 +4,9 @@
   "version": "1.1.0",
   "description": "Download video and audio from YouTube directly from the player controls, in every available resolution.",
   "minimum_chrome_version": "102",
-  "permissions": ["nativeMessaging", "downloads", "storage"],
+  "permissions": ["nativeMessaging", "downloads", "storage", "cookies"],
   "host_permissions": [
-    "https://www.youtube.com/*",
+    "https://*.youtube.com/*",
     "http://127.0.0.1/*"
   ],
   "background": {
@@ -22,7 +22,11 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["icons/favicon.svg"],
+      "resources": [
+        "icons/favicon.svg",
+        "fonts/Geist-Variable.woff2",
+        "fonts/GeistMono-Variable.woff2"
+      ],
       "matches": ["https://www.youtube.com/*"]
     }
   ],
