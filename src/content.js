@@ -60,6 +60,10 @@
     errorCode: null,
     job: null,
     loadToken: 0,
+    animateTabSlide: false,
+    animateCodecSlide: false,
+    animateTabBody: false,
+    staggerNextRows: false,
     clip: {
       enabled: false,
       start: "",
@@ -71,11 +75,126 @@
   let bgPort = null;
   let clientReqSeq = 0;
   let warmTimer = null;
-  let closeTimer = null;
   let clipDragState = null;
   let lastClipDragAt = 0;
   let premiereLoadPromise = null;
   const pendingResponses = new Map();
+
+  const motionApi = (typeof window !== "undefined" && window.__ytdlMotion) || {};
+  const motionAnimate = typeof motionApi.animate === "function" ? motionApi.animate : null;
+  const motionSpring = typeof motionApi.spring === "function" ? motionApi.spring : undefined;
+  const reducedMotionQuery =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : null;
+
+  function prefersReducedMotion() {
+    return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+  }
+
+  const activeAnims = new Map();
+  const elAnims = new WeakMap();
+  const pressedElements = new Set();
+
+  function cancelHandle(anim) {
+    if (!anim) return;
+    try {
+      if (typeof anim.stop === "function") anim.stop();
+      else if (typeof anim.cancel === "function") anim.cancel();
+    } catch {}
+  }
+
+  function stopAnim(key) {
+    const prev = activeAnims.get(key);
+    if (!prev) return;
+    activeAnims.delete(key);
+    cancelHandle(prev);
+  }
+
+  function applyInstantStyles(el, keyframes) {
+    for (const [prop, val] of Object.entries(keyframes)) {
+      const finalVal = Array.isArray(val) ? val[val.length - 1] : val;
+      if (finalVal !== undefined && finalVal !== null) {
+        el.style[prop] = String(finalVal);
+      }
+    }
+  }
+
+  function runMotion(key, el, keyframes, options) {
+    stopAnim(key);
+    if (!el) return null;
+    if (!motionAnimate || prefersReducedMotion()) {
+      applyInstantStyles(el, keyframes);
+      return null;
+    }
+    const anim = motionAnimate(el, keyframes, options);
+    activeAnims.set(key, anim);
+    if (anim && anim.finished) {
+      anim.finished
+        .then(() => {
+          if (activeAnims.get(key) === anim) activeAnims.delete(key);
+        })
+        .catch(() => {});
+    }
+    return anim;
+  }
+
+  function runElMotion(el, keyframes, options) {
+    if (!el) return null;
+    const prev = elAnims.get(el);
+    if (prev) {
+      elAnims.delete(el);
+      cancelHandle(prev);
+    }
+    if (!motionAnimate || prefersReducedMotion()) {
+      applyInstantStyles(el, keyframes);
+      return null;
+    }
+    const anim = motionAnimate(el, keyframes, options);
+    elAnims.set(el, anim);
+    if (anim && anim.finished) {
+      anim.finished
+        .then(() => {
+          if (elAnims.get(el) === anim) elAnims.delete(el);
+        })
+        .catch(() => {});
+    }
+    return anim;
+  }
+
+  function pressDown(el) {
+    if (!el || el.disabled) return;
+    pressedElements.add(el);
+    runElMotion(el, { transform: "scale(0.95)" }, { duration: 0.08, ease: "easeOut" });
+  }
+
+  function releasePressedElement(el) {
+    if (!el || !pressedElements.has(el)) return;
+    pressedElements.delete(el);
+    runElMotion(
+      el,
+      { transform: "scale(1)" },
+      motionSpring ? { type: motionSpring, duration: 0.2, bounce: 0.2 } : { duration: 0.14 }
+    );
+  }
+
+  function releaseAllPressed() {
+    if (!pressedElements.size) return;
+    for (const el of Array.from(pressedElements)) {
+      releasePressedElement(el);
+    }
+  }
+
+  function getPressTarget(node) {
+    if (!node || !node.closest) return null;
+    const direct = node.closest(
+      ".ytdl-tab, .ytdl-codec-opt, .ytdl-row-dl-btn, .ytdl-btn, .ytdl-cancel, .ytdl-open-folder, .ytdl-close, .ytdl-shorts-btn"
+    );
+    if (direct && !direct.disabled) return direct;
+    const row = node.closest(".ytdl-row:not(.ytdl-row-asset)");
+    if (row && !row.disabled) return row.querySelector(".ytdl-row-dl");
+    return null;
+  }
 
   function loadPremiereSetting() {
     if (state.premiereLoaded) return Promise.resolve(state.premiereReady);
@@ -825,6 +944,10 @@
       btn.title = "Download";
       btn.setAttribute("aria-label", "Download");
       btn.innerHTML = ICON_DOWNLOAD;
+      btn.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 && event.pointerType === "mouse") return;
+        pressDown(btn);
+      });
       btn.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -883,6 +1006,10 @@
     button.title = "Download";
     button.setAttribute("aria-label", "Download");
     button.innerHTML = ICON_DOWNLOAD;
+    button.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 && event.pointerType === "mouse") return;
+      pressDown(button);
+    });
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -1005,11 +1132,13 @@
       </div>
       <div class="ytdl-nav-row">
         <div class="ytdl-tabs" role="tablist" aria-label="Download type">
+          <span class="ytdl-pill-indicator" aria-hidden="true"></span>
           <button class="ytdl-tab" type="button" role="tab" data-tab="video">Video</button>
           <button class="ytdl-tab" type="button" role="tab" data-tab="audio">Audio</button>
           <button class="ytdl-tab" type="button" role="tab" data-tab="assets">Assets</button>
         </div>
         <div class="ytdl-codec-switch" role="radiogroup" aria-label="Codec preference" hidden>
+          <span class="ytdl-pill-indicator ytdl-pill-indicator-sub" aria-hidden="true"></span>
           <button class="ytdl-codec-opt" type="button" role="radio" data-codec="best" title="Best quality available (VP9 / AV1 / H.264)">Best</button>
           <button class="ytdl-codec-opt" type="button" role="radio" data-codec="h264" title="Prefer H.264 MP4 for video editors like Premiere Pro (auto-transcodes VP9/AV1 or >1080p)">H.264 (Edit)</button>
         </div>
@@ -1018,12 +1147,12 @@
         <div class="ytdl-clip-bar">
           <label class="ytdl-clip-toggle">
             <input class="ytdl-clip-enable" type="checkbox">
-            <span class="ytdl-clip-switch" aria-hidden="true"></span>
+            <span class="ytdl-clip-switch" aria-hidden="true"><span class="ytdl-clip-thumb"></span></span>
             <span class="ytdl-clip-title">Clip / Trim</span>
           </label>
           <span class="ytdl-clip-badge" hidden></span>
         </div>
-        <div class="ytdl-clip-controls" aria-hidden="true">
+        <div class="ytdl-clip-controls" aria-hidden="true" hidden>
           <div class="ytdl-clip-controls-inner">
             <div class="ytdl-clip-row">
               <div class="ytdl-clip-field">
@@ -1053,20 +1182,36 @@
       <div class="ytdl-banner" role="status" hidden></div>
       <div class="ytdl-body"></div>
       <div class="ytdl-foot" hidden>
-        <div class="ytdl-progress-main">
-          <div class="ytdl-progress-head">
-            <span class="ytdl-progress-label" aria-live="polite"></span>
-            <span class="ytdl-progress-pct"></span>
+        <div class="ytdl-foot-inner">
+          <div class="ytdl-progress-main">
+            <div class="ytdl-progress-head">
+              <span class="ytdl-progress-label" aria-live="polite"></span>
+              <span class="ytdl-progress-pct"></span>
+            </div>
+            <div class="ytdl-progress-track"><div class="ytdl-progress-fill"></div></div>
           </div>
-          <div class="ytdl-progress-track"><div class="ytdl-progress-fill"></div></div>
+          <button class="ytdl-open-folder" type="button" hidden>Open folder</button>
+          <button class="ytdl-cancel" type="button" hidden>Cancel</button>
         </div>
-        <button class="ytdl-open-folder" type="button" hidden>Open folder</button>
-        <button class="ytdl-cancel" type="button" hidden>Cancel</button>
       </div>
     `;
 
     ["click", "dblclick", "mousedown", "pointerdown", "contextmenu", "keydown", "keypress", "keyup"].forEach((name) => {
       panel.addEventListener(name, (event) => event.stopPropagation());
+    });
+
+    panel.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 && event.pointerType === "mouse") return;
+      pressDown(getPressTarget(event.target));
+    });
+    panel.addEventListener("pointerup", (event) => {
+      releasePressedElement(getPressTarget(event.target));
+    });
+    panel.addEventListener("pointerout", (event) => {
+      const target = getPressTarget(event.target);
+      if (target && (!event.relatedTarget || !target.contains(event.relatedTarget))) {
+        releasePressedElement(target);
+      }
     });
 
     panel.querySelector(".ytdl-close").addEventListener("click", closePanel);
@@ -1076,6 +1221,9 @@
         if (state.activeTab === tab.dataset.tab) return;
         state.activeTab = tab.dataset.tab;
         state.showAllFormats = false;
+        state.animateTabSlide = true;
+        state.animateTabBody = true;
+        state.staggerNextRows = false;
         render();
       });
     });
@@ -1085,6 +1233,7 @@
         const nextPremiere = btn.dataset.codec === "h264";
         if (nextPremiere === state.premiereReady) return;
         savePremiereSetting(nextPremiere);
+        state.animateCodecSlide = true;
         render();
       });
     });
@@ -1145,6 +1294,35 @@
     return panel;
   }
 
+  function syncPillIndicator(container, activeBtn, animKey, shouldAnimate) {
+    if (!container || !activeBtn) return;
+    const indicator = container.querySelector(".ytdl-pill-indicator");
+    if (!indicator) return;
+    const x = activeBtn.offsetLeft;
+    const w = activeBtn.offsetWidth;
+    if (w <= 0) return;
+
+    const alreadyPositioned = indicator.dataset.positioned === "1";
+    indicator.dataset.positioned = "1";
+
+    if (!shouldAnimate || !alreadyPositioned) {
+      stopAnim(animKey);
+      indicator.style.transform = `translateX(${x}px)`;
+      indicator.style.width = `${w}px`;
+      return;
+    }
+
+    runMotion(
+      animKey,
+      indicator,
+      {
+        transform: `translateX(${x}px)`,
+        width: `${w}px`
+      },
+      motionSpring ? { type: motionSpring, duration: 0.26, bounce: 0.1 } : { duration: 0.2 }
+    );
+  }
+
   async function togglePanel() {
     const activeId = currentVideoId();
     if (state.open && activeId && state.videoId === activeId) {
@@ -1156,35 +1334,68 @@
     }
     const panel = ensurePanel();
     if (!panel) return;
-    if (closeTimer) {
-      clearTimeout(closeTimer);
-      closeTimer = null;
-    }
+    stopAnim("panel");
     state.open = true;
     panel.hidden = false;
     updatePanelPosition();
-    void panel.offsetWidth;
-    panel.classList.add("ytdl-panel-open");
+
+    runMotion(
+      "panel",
+      panel,
+      {
+        opacity: [0, 1],
+        transform: ["translateY(8px) scale(0.97)", "translateY(0px) scale(1)"]
+      },
+      motionSpring ? { type: motionSpring, duration: 0.24, bounce: 0.12 } : { duration: 0.2 }
+    );
 
     await loadPremiereSetting();
     if (!state.open) return;
     if (!state.formats || state.videoId !== currentVideoId()) {
       loadFormats();
     } else {
+      state.staggerNextRows = true;
       render();
     }
   }
 
   function closePanel() {
-    state.open = false;
     const panel = state.panel || document.querySelector(".ytdl-panel");
+    if (!state.open && (!panel || panel.hidden)) return;
+    state.open = false;
     if (!panel) return;
-    panel.classList.remove("ytdl-panel-open");
-    if (closeTimer) clearTimeout(closeTimer);
-    closeTimer = setTimeout(() => {
-      closeTimer = null;
-      if (!state.open && panel) panel.hidden = true;
-    }, 155);
+    stopAnim("panel-height");
+    panel.style.height = "";
+    delete panel.dataset.hasRendered;
+
+    if (!motionAnimate || prefersReducedMotion()) {
+      stopAnim("panel");
+      panel.hidden = true;
+      panel.style.opacity = "";
+      panel.style.transform = "";
+      return;
+    }
+
+    const anim = runMotion(
+      "panel",
+      panel,
+      {
+        opacity: [1, 0],
+        transform: ["translateY(0px) scale(1)", "translateY(6px) scale(0.98)"]
+      },
+      { duration: 0.14, ease: "easeOut" }
+    );
+    if (anim && anim.finished) {
+      anim.finished
+        .then(() => {
+          if (!state.open && (!activeAnims.has("panel") || activeAnims.get("panel") === anim)) {
+            panel.hidden = true;
+          }
+        })
+        .catch(() => {});
+    } else {
+      panel.hidden = true;
+    }
   }
 
   async function loadFormats() {
@@ -1204,6 +1415,7 @@
       const hasVideo = cached.formats.some((format) => format.kind !== "audio");
       state.activeTab = hasVideo ? "video" : "audio";
       state.showAllFormats = false;
+      state.staggerNextRows = true;
       updateButtonBusy();
       render();
       return;
@@ -1228,6 +1440,7 @@
       const hasVideo = response.data.formats.some((format) => format.kind !== "audio");
       state.activeTab = hasVideo ? "video" : "audio";
       state.showAllFormats = false;
+      state.staggerNextRows = true;
     } else {
       state.error = errorText(response.error);
       state.errorCode = response.code || null;
@@ -1239,6 +1452,54 @@
     const panel = state.panel || document.querySelector(".ytdl-panel");
     if (!panel) return;
 
+    const shouldAnimateHeight = Boolean(
+      state.open &&
+      !panel.hidden &&
+      panel.dataset.hasRendered === "1" &&
+      motionAnimate &&
+      !prefersReducedMotion()
+    );
+
+    if (!shouldAnimateHeight) {
+      stopAnim("panel-height");
+      panel.style.height = "";
+      renderContent(panel);
+      if (state.open && !panel.hidden) {
+        panel.dataset.hasRendered = "1";
+      }
+      return;
+    }
+
+    stopAnim("panel-height");
+    const fromHeight = panel.offsetHeight;
+    panel.style.height = "";
+    renderContent(panel);
+    const toHeight = panel.offsetHeight;
+
+    if (fromHeight > 0 && toHeight > 0 && Math.abs(toHeight - fromHeight) > 2) {
+      panel.style.height = `${fromHeight}px`;
+      const anim = runMotion(
+        "panel-height",
+        panel,
+        { height: [`${fromHeight}px`, `${toHeight}px`] },
+        { duration: 0.22, ease: [0.2, 0, 0, 1] }
+      );
+      if (anim && anim.finished) {
+        anim.finished
+          .then(() => {
+            if (!activeAnims.has("panel-height") || activeAnims.get("panel-height") === anim) {
+              panel.style.height = "";
+              updateBodyScrollFade();
+            }
+          })
+          .catch(() => {});
+      } else {
+        panel.style.height = "";
+      }
+    }
+  }
+
+  function renderContent(panel) {
     updatePanelPosition();
 
     const sub = panel.querySelector(".ytdl-head-sub");
@@ -1246,11 +1507,17 @@
     else if (state.loading) sub.textContent = "Fetching available formats…";
     else sub.textContent = "YouTube";
 
+    const tabsWrap = panel.querySelector(".ytdl-tabs");
+    let activeTabEl = null;
     panel.querySelectorAll(".ytdl-tab").forEach((tab) => {
       const active = tab.dataset.tab === state.activeTab;
       tab.classList.toggle("ytdl-active", active);
       tab.setAttribute("aria-selected", active ? "true" : "false");
+      if (active) activeTabEl = tab;
     });
+    const animateTabSlide = state.animateTabSlide;
+    state.animateTabSlide = false;
+    syncPillIndicator(tabsWrap, activeTabEl, "tab-indicator", animateTabSlide);
 
     const banner = panel.querySelector(".ytdl-banner");
     const warnings = [];
@@ -1266,6 +1533,7 @@
     const body = panel.querySelector(".ytdl-body");
     body.textContent = "";
 
+    let staggerEligible = false;
     if (state.loading) {
       for (let index = 0; index < 5; index += 1) {
         const row = document.createElement("div");
@@ -1299,6 +1567,7 @@
         listEl.className = "ytdl-list";
         list.forEach((format) => listEl.appendChild(buildRow(format)));
         body.appendChild(listEl);
+        staggerEligible = true;
 
         if (rawList.length > dedupedList.length || state.showAllFormats) {
           const toggleAllBtn = document.createElement("button");
@@ -1316,6 +1585,32 @@
       }
     }
 
+    const animateBody = state.animateTabBody;
+    state.animateTabBody = false;
+    const shouldStagger = state.staggerNextRows && staggerEligible;
+    if (staggerEligible || !state.loading) {
+      state.staggerNextRows = false;
+    }
+
+    if (animateBody && body.firstElementChild) {
+      runMotion(
+        "tab-body",
+        body.firstElementChild,
+        { opacity: [0, 1], transform: ["translateY(4px)", "translateY(0px)"] },
+        { duration: 0.16, ease: "easeOut" }
+      );
+    } else if (shouldStagger) {
+      const rows = Array.from(body.querySelectorAll(".ytdl-row")).slice(0, 5);
+      rows.forEach((row, index) => {
+        runMotion(
+          `row-stagger-${index}`,
+          row,
+          { opacity: [0, 1], transform: ["translateY(6px)", "translateY(0px)"] },
+          { duration: 0.18, delay: index * 0.02, ease: [0.2, 0, 0, 1] }
+        );
+      });
+    }
+
     renderFooter();
     syncPremiereUI();
     syncClipUI();
@@ -1331,14 +1626,24 @@
 
     const showPremiere = Boolean(state.activeTab === "video" && !state.error);
     wrap.hidden = !showPremiere;
-    if (!showPremiere) return;
+    if (!showPremiere) {
+      const indicator = wrap.querySelector(".ytdl-pill-indicator");
+      if (indicator) delete indicator.dataset.positioned;
+      state.animateCodecSlide = false;
+      return;
+    }
 
+    let activeCodecEl = null;
     wrap.querySelectorAll(".ytdl-codec-opt").forEach((btn) => {
       const isH264Btn = btn.dataset.codec === "h264";
       const active = isH264Btn ? Boolean(state.premiereReady) : !state.premiereReady;
       btn.classList.toggle("ytdl-active", active);
       btn.setAttribute("aria-checked", active ? "true" : "false");
+      if (active) activeCodecEl = btn;
     });
+    const animateCodec = state.animateCodecSlide;
+    state.animateCodecSlide = false;
+    syncPillIndicator(wrap, activeCodecEl, "codec-indicator", animateCodec);
   }
 
   function syncRowsUI() {
@@ -1381,6 +1686,7 @@
     const showClip = Boolean(
       state.formats && !state.loading && !state.error && state.activeTab !== "assets"
     );
+    const wasVisible = !clipWrap.hidden;
     clipWrap.hidden = !showClip;
     if (!showClip) {
       if (isShortsPage()) {
@@ -1399,12 +1705,96 @@
     const errorEl = clipWrap.querySelector(".ytdl-clip-error");
 
     const enabled = Boolean(state.clip.enabled);
+    const prevOpen = controls.dataset.open === "1";
     enableCb.checked = enabled;
-    clipWrap.classList.toggle("ytdl-clip-open", enabled);
+    controls.dataset.open = enabled ? "1" : "0";
     controls.setAttribute("aria-hidden", enabled ? "false" : "true");
     controls.querySelectorAll("input, button").forEach((el) => {
       el.tabIndex = enabled ? 0 : -1;
     });
+
+    if (wasVisible && prevOpen !== enabled) {
+      stopAnim("panel-height");
+      panel.style.height = "";
+    }
+
+    const thumb = clipWrap.querySelector(".ytdl-clip-thumb");
+    if (thumb) {
+      const targetTransform = enabled ? "translateX(12px)" : "translateX(0px)";
+      if (wasVisible && prevOpen !== enabled) {
+        runMotion(
+          "clip-thumb",
+          thumb,
+          { transform: targetTransform },
+          motionSpring ? { type: motionSpring, duration: 0.22, bounce: 0.15 } : { duration: 0.15 }
+        );
+      } else {
+        stopAnim("clip-thumb");
+        thumb.style.transform = targetTransform;
+      }
+    }
+
+    if (!wasVisible) {
+      stopAnim("clip-drawer");
+      controls.hidden = !enabled;
+      controls.style.height = enabled ? "auto" : "0px";
+      controls.style.opacity = enabled ? "1" : "0";
+    } else if (prevOpen !== enabled) {
+      if (enabled) {
+        stopAnim("clip-drawer");
+        controls.hidden = false;
+        controls.style.height = "0px";
+        const targetHeight = controls.scrollHeight;
+        const anim = runMotion(
+          "clip-drawer",
+          controls,
+          { height: ["0px", `${targetHeight}px`], opacity: [0, 1] },
+          { duration: 0.22, ease: [0.2, 0, 0, 1] }
+        );
+        if (anim && anim.finished) {
+          anim.finished
+            .then(() => {
+              if (state.clip.enabled && (!activeAnims.has("clip-drawer") || activeAnims.get("clip-drawer") === anim)) {
+                controls.style.height = "auto";
+                updateBodyScrollFade();
+              }
+            })
+            .catch(() => {});
+        } else {
+          controls.style.height = "auto";
+        }
+      } else {
+        const currentHeight = controls.offsetHeight;
+        stopAnim("clip-drawer");
+        if (currentHeight <= 0) {
+          controls.hidden = true;
+          controls.style.height = "0px";
+          controls.style.opacity = "0";
+        } else {
+          controls.style.height = `${currentHeight}px`;
+          const anim = runMotion(
+            "clip-drawer",
+            controls,
+            { height: [`${currentHeight}px`, "0px"], opacity: [1, 0] },
+            { duration: 0.18, ease: [0.2, 0, 0, 1] }
+          );
+          if (anim && anim.finished) {
+            anim.finished
+              .then(() => {
+                if (!state.clip.enabled && (!activeAnims.has("clip-drawer") || activeAnims.get("clip-drawer") === anim)) {
+                  controls.hidden = true;
+                  controls.style.height = "0px";
+                  updateBodyScrollFade();
+                }
+              })
+              .catch(() => {});
+          } else {
+            controls.hidden = true;
+            controls.style.height = "0px";
+          }
+        }
+      }
+    }
     exactCb.checked = Boolean(state.clip.exactCuts);
 
     if (startInput.value !== state.clip.start) startInput.value = state.clip.start;
@@ -1533,8 +1923,14 @@
     if (event.pointerId != null && clipDragState.pointerId !== event.pointerId) return;
     updateClipFromPointer(event.clientX);
   });
-  window.addEventListener("pointerup", finishClipDrag);
-  window.addEventListener("pointercancel", finishClipDrag);
+  window.addEventListener("pointerup", (event) => {
+    releaseAllPressed();
+    finishClipDrag(event);
+  });
+  window.addEventListener("pointercancel", (event) => {
+    releaseAllPressed();
+    finishClipDrag(event);
+  });
 
   function syncProgressClipBar() {
     const player = document.querySelector("#movie_player");
@@ -1758,14 +2154,49 @@
     // Thumbnail row
     const thumbRow = document.createElement("button");
     thumbRow.type = "button";
-    thumbRow.className = "ytdl-row";
-    thumbRow.innerHTML = `
-      <span class="ytdl-row-main">
-        <span class="ytdl-row-head"><span class="ytdl-row-res">Thumbnail (Max Res)</span></span>
-        <span class="ytdl-row-sub">JPG · Highest available</span>
-      </span>
-      <span class="ytdl-row-dl" aria-hidden="true">${ICON_DOWNLOAD}</span>
+    thumbRow.className = "ytdl-row ytdl-row-thumb";
+
+    const rawThumb =
+      state.formats && typeof state.formats.thumbnail === "string" ? state.formats.thumbnail : "";
+    const fallbackThumb = state.videoId
+      ? `https://i.ytimg.com/vi/${encodeURIComponent(state.videoId)}/hqdefault.jpg`
+      : "";
+    const thumbUrl = /^https?:\/\//i.test(rawThumb) ? rawThumb : fallbackThumb;
+
+    if (thumbUrl) {
+      const thumbWrap = document.createElement("span");
+      thumbWrap.className = "ytdl-thumb-wrap";
+      thumbWrap.setAttribute("aria-hidden", "true");
+      const thumbImg = document.createElement("img");
+      thumbImg.className = "ytdl-thumb-preview";
+      thumbImg.alt = "";
+      thumbImg.loading = "lazy";
+      thumbImg.src = thumbUrl;
+      thumbImg.addEventListener("error", () => {
+        if (thumbImg.dataset.fallbackUsed !== "1" && fallbackThumb && thumbImg.src !== fallbackThumb) {
+          thumbImg.dataset.fallbackUsed = "1";
+          thumbImg.src = fallbackThumb;
+        } else {
+          thumbImg.hidden = true;
+        }
+      });
+      thumbWrap.appendChild(thumbImg);
+      thumbRow.appendChild(thumbWrap);
+    }
+
+    const thumbMain = document.createElement("span");
+    thumbMain.className = "ytdl-row-main";
+    thumbMain.innerHTML = `
+      <span class="ytdl-row-head"><span class="ytdl-row-res">Thumbnail (Max Res)</span></span>
+      <span class="ytdl-row-sub">JPG · Highest available</span>
     `;
+    const thumbDl = document.createElement("span");
+    thumbDl.className = "ytdl-row-dl";
+    thumbDl.setAttribute("aria-hidden", "true");
+    thumbDl.innerHTML = ICON_DOWNLOAD;
+
+    thumbRow.appendChild(thumbMain);
+    thumbRow.appendChild(thumbDl);
     thumbRow.addEventListener("click", () => startAssetDownload({ assetType: "thumbnail" }));
     listEl.appendChild(thumbRow);
 
@@ -1995,6 +2426,7 @@
     const panel = state.panel || document.querySelector(".ytdl-panel");
     if (!panel) return;
     const foot = panel.querySelector(".ytdl-foot");
+    const footInner = panel.querySelector(".ytdl-foot-inner");
     const label = panel.querySelector(".ytdl-progress-label");
     const pct = panel.querySelector(".ytdl-progress-pct");
     const fill = panel.querySelector(".ytdl-progress-fill");
@@ -2002,12 +2434,45 @@
     const openFolder = panel.querySelector(".ytdl-open-folder");
 
     if (!state.job) {
-      foot.hidden = true;
+      foot.dataset.jobState = "";
+      if (foot.hidden) return;
+      stopAnim("panel-height");
+      panel.style.height = "";
+      const currentHeight = foot.offsetHeight;
+      stopAnim("foot-drawer");
+      if (currentHeight <= 0 || !motionAnimate || prefersReducedMotion()) {
+        foot.hidden = true;
+        foot.style.height = "";
+        foot.style.opacity = "";
+        return;
+      }
+      const anim = runMotion(
+        "foot-drawer",
+        foot,
+        { height: [`${currentHeight}px`, "0px"], opacity: [1, 0] },
+        { duration: 0.18, ease: [0.2, 0, 0, 1] }
+      );
+      if (anim && anim.finished) {
+        anim.finished
+          .then(() => {
+            if (!state.job && (!activeAnims.has("foot-drawer") || activeAnims.get("foot-drawer") === anim)) {
+              foot.hidden = true;
+              foot.style.height = "";
+              foot.style.opacity = "";
+            }
+          })
+          .catch(() => {});
+      } else {
+        foot.hidden = true;
+      }
       return;
     }
 
-    foot.hidden = false;
+    const wasHidden = foot.hidden;
+    const prevJobState = foot.dataset.jobState || "";
     const job = state.job;
+    foot.dataset.jobState = job.state || "";
+
     const cancellable =
       job.active &&
       (job.state === "starting" ||
@@ -2078,8 +2543,54 @@
       ((job.state === "downloading" || job.state === "clipping" || job.state === "transcoding") &&
         percent > 0);
     pct.textContent = showPct ? `${Math.round(percent)}%` : "";
-    fill.style.width = `${percent}%`;
-    fill.classList.toggle("ytdl-indeterminate", indeterminate);
+
+    if (indeterminate) {
+      stopAnim("progress-fill");
+      fill.style.transform = "";
+      fill.classList.add("ytdl-indeterminate");
+    } else {
+      fill.classList.remove("ytdl-indeterminate");
+      const scale = Math.max(0, Math.min(1, percent / 100));
+      runMotion(
+        "progress-fill",
+        fill,
+        { transform: `scaleX(${scale})` },
+        { duration: 0.16, ease: "easeOut" }
+      );
+    }
+
+    if (wasHidden) {
+      stopAnim("panel-height");
+      panel.style.height = "";
+      stopAnim("foot-drawer");
+      foot.hidden = false;
+      foot.style.height = "0px";
+      const targetHeight = foot.scrollHeight;
+      const anim = runMotion(
+        "foot-drawer",
+        foot,
+        { height: ["0px", `${targetHeight}px`], opacity: [0, 1] },
+        { duration: 0.2, ease: [0.2, 0, 0, 1] }
+      );
+      if (anim && anim.finished) {
+        anim.finished
+          .then(() => {
+            if (state.job && (!activeAnims.has("foot-drawer") || activeAnims.get("foot-drawer") === anim)) {
+              foot.style.height = "auto";
+            }
+          })
+          .catch(() => {});
+      } else {
+        foot.style.height = "auto";
+      }
+    } else if (prevJobState !== "saved" && job.state === "saved" && footInner) {
+      runMotion(
+        "foot-content",
+        footInner,
+        { opacity: [0.35, 1], transform: ["translateY(2px)", "translateY(0px)"] },
+        { duration: 0.18, ease: "easeOut" }
+      );
+    }
   }
 
   function showToast(message, isError) {
@@ -2102,6 +2613,10 @@
       scheduleWarmFormats();
       return;
     }
+    releaseAllPressed();
+    for (const key of Array.from(activeAnims.keys())) {
+      stopAnim(key);
+    }
     closePanel();
     state.videoId = videoId;
     state.formats = null;
@@ -2111,6 +2626,10 @@
     state.activeTab = "video";
     state.showAllFormats = false;
     state.selectedSubKey = null;
+    state.animateTabSlide = false;
+    state.animateCodecSlide = false;
+    state.animateTabBody = false;
+    state.staggerNextRows = false;
     state.loadToken += 1;
     resetClipState();
     syncProgressClipBar();

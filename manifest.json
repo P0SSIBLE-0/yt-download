@@ -15,7 +15,7 @@
   "content_scripts": [
     {
       "matches": ["https://www.youtube.com/*"],
-      "js": ["src/content.js"],
+      "js": ["vendor/motion-mini.js", "src/content.js"],
       "css": ["src/styles.css"],
       "run_at": "document_idle"
     }
