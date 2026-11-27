@@ -70,16 +70,16 @@ node .\host\test-host.js
 
 ```
 YouTube page
-  └─ src/content.js  (adds the button + panel, receives streamed progress)
+  └─ src/content/    (modular UI: state, animations, formats, trimmer, panel, youtube, index)
        │ chrome.runtime.connect ("ytdl-content")
        ▼
   src/background.js  (MV3 service worker, bridges content ports ↔ native host)
        │ chrome.runtime.connectNative("com.ytdownload.host")
        ▼
   host/run-host.bat → host/native-host.js  (4-byte UInt32LE length-prefixed JSON stdio)
-       └─ host/downloader.js  (transport-agnostic yt-dlp / ffmpeg manager)
+       └─ host/downloader.js  (facade over host/lib/: process-manager, ytdlp, transcoder, fs-utils)
             ├─ formats   → yt-dlp -J (stripped to UI fields, < 1 MB)
-            ├─ download  → yt-dlp -f … (streams progress, merges with ffmpeg, saves to Downloads)
+            ├─ download  → yt-dlp -f … (streams progress, merges/transcodes with ffmpeg, saves to Downloads)
             ├─ cancel    → terminates yt-dlp/ffmpeg process tree & cleans temp dir
             └─ openFolder → reveals file in Windows Explorer
 ```
@@ -114,20 +114,32 @@ Downloading content may violate YouTube's Terms of Service and copyright law. Us
 yt-download/
 ├─ manifest.json                MV3 manifest (nativeMessaging permission)
 ├─ icons/                       extension icons
+├─ vendor/
+│  └─ motion-mini.js            lightweight animation helper
 ├─ src/
-│  ├─ content.js                player button, format panel, real-time progress UI
+│  ├─ content/                  modular content scripts (zero-build IIFE namespace)
+│  │  ├─ state.js               shared state store & chrome.storage.local persistence
+│  │  ├─ animations.js          Motion wrappers, reduced-motion guard & cancellation
+│  │  ├─ formats.js             format deduplication, codec filtering & clip size scaling
+│  │  ├─ trimmer.js             clip/trim validation & YouTube scrubber handles
+│  │  ├─ panel.js               panel DOM, tabs, GPU progress footer & completion state
+│  │  ├─ youtube.js             watch/shorts button injection & SPA navigation lifecycle
+│  │  └─ index.js               entry point & background port bridge
 │  ├─ styles.css                panel + button styling (YouTube dark theme)
 │  ├─ background.js             MV3 service worker bridging content ports ↔ native host
 │  ├─ popup.html/js             native host status, install command copy, Downloads shortcut
 │  └─ setup.html                built-in setup guide
-├─ host/
-│  ├─ downloader.js             transport-agnostic yt-dlp / ffmpeg runner & event emitter
-│  ├─ native-host.js            Chrome Native Messaging stdio host (UInt32LE framing)
-│  ├─ run-host.bat              Windows launcher (@echo off)
-│  ├─ com.ytdownload.host.json  Native Messaging host manifest template
-│  ├─ install-host.ps1          idempotent per-user HKCU registry installer
-│  ├─ uninstall-host.ps1        registry uninstaller
-│  └─ test-host.js              Native Messaging stdio smoke test
-└─ server/
-   └─ server.js                 optional HTTP wrapper reusing host/downloader.js
+└─ host/
+   ├─ lib/
+   │  ├─ process-manager.js     active child process tracking & process-tree termination
+   │  ├─ ytdlp.js               metadata extraction, download/asset args & updater
+   │  ├─ transcoder.js          FFmpeg NVENC/CPU H.264 transcoding & progress parsing
+   │  └─ fs-utils.js            path sanitization, Downloads dir & Explorer reveal
+   ├─ downloader.js             thin orchestrator/facade over host/lib/
+   ├─ native-host.js            Chrome Native Messaging stdio host (UInt32LE framing)
+   ├─ run-host.bat              Windows launcher (@echo off)
+   ├─ com.ytdownload.host.json  Native Messaging host manifest template
+   ├─ install-host.ps1          idempotent per-user HKCU registry installer
+   ├─ uninstall-host.ps1        registry uninstaller
+   └─ test-host.js              Native Messaging stdio smoke test
 ```

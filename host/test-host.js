@@ -267,6 +267,11 @@ async function runSmokeTest() {
     assert.strictEqual(ffUpdate.speed, "2.50x · 2048kB");
     assert.strictEqual(ffUpdate.eta, "00:07");
 
+    const ytdlpSpeedUpdate = parseProgressUpdate(" 42.5%|  2.50MiB/s|00:12", {
+      isClip: false
+    });
+    assert.strictEqual(ytdlpSpeedUpdate.speed, "21.0 Mbps");
+
     const mergeStage = parseProgressUpdate("[Merger] Merging formats into \"out.mp4\"", {
       clipDurationSec: dur,
       isClip: true,

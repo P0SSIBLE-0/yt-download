@@ -184,6 +184,7 @@
 
 .ytdl-head {
   display: flex;
+  flex-shrink: 0;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
@@ -245,6 +246,7 @@
 
 .ytdl-nav-row {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
@@ -355,6 +357,7 @@
 }
 
 .ytdl-clip {
+  flex-shrink: 0;
   margin: 0 12px 6px;
   padding: 8px 10px;
   background: rgba(255, 255, 255, 0.04);
@@ -688,6 +691,7 @@
 }
 
 .ytdl-banner {
+  flex-shrink: 0;
   margin: 0 12px 6px;
   padding: 7px 10px;
   color: rgba(255, 255, 255, 0.8);
@@ -1133,6 +1137,7 @@
 }
 
 .ytdl-foot {
+  flex: 0 0 auto;
   overflow: hidden;
   border-top: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.03);

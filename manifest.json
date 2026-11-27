@@ -6,8 +6,7 @@
   "minimum_chrome_version": "102",
   "permissions": ["nativeMessaging", "downloads", "storage", "cookies"],
   "host_permissions": [
-    "https://*.youtube.com/*",
-    "http://127.0.0.1/*"
+    "https://*.youtube.com/*"
   ],
   "background": {
     "service_worker": "src/background.js"
@@ -15,7 +14,16 @@
   "content_scripts": [
     {
       "matches": ["https://www.youtube.com/*"],
-      "js": ["vendor/motion-mini.js", "src/content.js"],
+      "js": [
+        "vendor/motion-mini.js",
+        "src/content/state.js",
+        "src/content/animations.js",
+        "src/content/formats.js",
+        "src/content/trimmer.js",
+        "src/content/panel.js",
+        "src/content/youtube.js",
+        "src/content/index.js"
+      ],
       "css": ["src/styles.css"],
       "run_at": "document_idle"
     }
